@@ -295,32 +295,222 @@ async function ytImportLiked(videos) {
     return { ok: true, added, count: next.length };
 }
 
+// P0安全性: localhost / プライベートIP / 内部ホストを厳格に拒否する (SSRF防止)
+function isPrivateHost(hostname) {
+    const h = String(hostname || '').toLowerCase().trim();
+    if (!h) return true;
+    if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.intranet') || h.endsWith('.internal') || h.endsWith('.home') || h.endsWith('.lan')) return true;
+    if (h === '::1' || h === '[::1]' || h === '0.0.0.0') return true;
+    // IPv4 マップド IPv6
+    if (h.includes('::ffff:')) {
+        const ip = h.split('::ffff:').pop()?.replace(/[\[\]]/g, '');
+        if (ip && isPrivateHost(ip)) return true;
+    }
+    // 標準的なIPv4
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
+        const parts = h.split('.').map(Number);
+        if (parts.some(n => isNaN(n) || n < 0 || n > 255)) return true;
+        const [a, b] = parts;
+        if (a === 0) return true;                      // 0.0.0.0/8
+        if (a === 10) return true;                     // 10.0.0.0/8
+        if (a === 127) return true;                    // 127.0.0.0/8 (loopback)
+        if (a === 169 && b === 254) return true;       // 169.254.0.0/16 (link-local)
+        if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+        if (a === 192 && b === 168) return true;      // 192.168.0.0/16
+        if (a >= 224) return true;                    // Multicast / Reserved
+    }
+    // IPv6 (保守的にプライベート・リンクローカルを拒否)
+    if (h.startsWith('[') || h.includes(':')) {
+        const clean = h.replace(/[\[\]]/g, '');
+        if (clean === '::' || clean === '::1' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
+    }
+    return false;
+}
+
+// HTML エンティティのデコード（数値実体参照を含む）
+function decodeHtmlEntities(str) {
+    if (!str) return '';
+    return str
+        .replace(/&#(\d+);/g, (_, dec) => {
+            try { return String.fromCodePoint(Number(dec)); } catch { return ''; }
+        })
+        .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+            try { return String.fromCodePoint(parseInt(hex, 16)); } catch { return ''; }
+        })
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&apos;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&nbsp;/g, ' ')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
 // Low-bandwidth, user-triggered page metadata fetch. Never crawls in background.
 async function fetchBookmarkMetadata(rawUrl) {
     let url;
     try { url = new URL(rawUrl); } catch { throw new Error('URLが不正です'); }
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('HTTP(S)以外は取得できません');
+    if (isPrivateHost(url.hostname)) throw new Error('ローカル/プライベートホストにはアクセスできません');
+
+    // キャッシュキーは fragment / tracking を除去して正規化
+    url.hash = '';
+    for (const p of [...url.searchParams.keys()]) {
+        if (/^(utm_|gclid|fbclid|mc_|igshid|_ga)/i.test(p)) url.searchParams.delete(p);
+    }
     const key = `meta:${url.href}`;
     const cached = await chrome.storage.local.get([key, 'bookmarkMetaCacheIndex']);
-    if (cached[key]?.savedAt && Date.now() - cached[key].savedAt < 7 * 86400000) return { ...cached[key], cached: true };
+    if (cached[key]?.savedAt && Date.now() - cached[key].savedAt < 7 * 86400000) {
+        return { ...cached[key], cached: true };
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4500);
+
     try {
-        const response = await fetch(url.href, { signal: controller.signal, credentials: 'omit', cache: 'force-cache', redirect: 'follow', headers: { Accept: 'text/html,application/xhtml+xml;q=0.9' } });
+        const response = await fetch(url.href, {
+            signal: controller.signal,
+            credentials: 'omit',
+            cache: 'force-cache',
+            redirect: 'follow',
+            headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8' }
+        });
+
+        if (response.url && isPrivateHost(new URL(response.url).hostname)) {
+            throw new Error('リダイレクト先がプライベートホストです');
+        }
+
         const type = response.headers.get('content-type') || '';
-        if (!response.ok || !/html|xhtml/i.test(type)) throw new Error('HTMLページを取得できません');
-        const reader = response.body?.getReader(); let bytes = new Uint8Array();
-        if (reader) { while (bytes.length < 180000) { const { value, done } = await reader.read(); if (done) break; const part = value.subarray(0, 180000 - bytes.length); const joined = new Uint8Array(bytes.length + part.length); joined.set(bytes); joined.set(part, bytes.length); bytes = joined; if (part.length < value.length) { await reader.cancel(); break; } } }
-        const html = new TextDecoder().decode(bytes);
-        const extract = (pattern) => html.match(pattern)?.[1]?.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400) || '';
-        const data = { title: extract(/<title[^>]*>([\s\S]*?)<\/title>/i), description: extract(/<meta[^>]+(?:name|property)=["'](?:description|og:description)["'][^>]+content=["']([^"']*)/i) || extract(/<meta[^>]+content=["']([^"']*)["'][^>]+(?:name|property)=["'](?:description|og:description)/i), keywords: extract(/<meta[^>]+name=["']keywords["'][^>]+content=["']([^"']*)/i), savedAt: Date.now() };
+        if (!response.ok || !/html|xhtml/i.test(type)) {
+            throw new Error('HTMLページを取得できません');
+        }
+
+        // 文字コード判定（Shift_JIS / EUC-JP / UTF-8）
+        let charset = 'utf-8';
+        const ctMatch = type.match(/charset=([a-zA-Z0-9_-]+)/i);
+        if (ctMatch) charset = ctMatch[1].toLowerCase();
+
+        const reader = response.body?.getReader();
+        let bytes = new Uint8Array();
+        const MAX_BYTES = 120000; // メタデータ取得には120KBで十分（省通信）
+
+        if (reader) {
+            try {
+                while (bytes.length < MAX_BYTES) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    const part = value.subarray(0, MAX_BYTES - bytes.length);
+                    const joined = new Uint8Array(bytes.length + part.length);
+                    joined.set(bytes);
+                    joined.set(part, bytes.length);
+                    bytes = joined;
+                    if (part.length < value.length) {
+                        await reader.cancel();
+                        break;
+                    }
+                }
+            } catch (readErr) {
+                if (bytes.length === 0) throw readErr;
+            }
+        }
+
+        // HTMLメタから charset を再確認（Shift_JISなどヘッダー未指定の日本語サイト対策）
+        let rawHeaderHtml = '';
+        try { rawHeaderHtml = new TextDecoder('ascii').decode(bytes.subarray(0, 2048)); } catch {}
+        const metaCharset = rawHeaderHtml.match(/<meta[^>]+charset=["']?([a-zA-Z0-9_-]+)/i) ||
+                           rawHeaderHtml.match(/<meta[^>]+http-equiv=["']content-type["'][^>]+content=["'][^"']*charset=([a-zA-Z0-9_-]+)/i);
+        if (metaCharset && metaCharset[1]) {
+            const mc = metaCharset[1].toLowerCase();
+            if (['shift_jis', 'sjis', 'euc-jp', 'iso-2022-jp', 'utf-8'].includes(mc)) {
+                charset = mc === 'sjis' ? 'shift_jis' : mc;
+            }
+        }
+
+        let html = '';
+        try {
+            html = new TextDecoder(charset, { fatal: false }).decode(bytes);
+        } catch {
+            html = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        }
+
+        const extract = (pattern) => {
+            const m = html.match(pattern);
+            return decodeHtmlEntities(m?.[1] || '').slice(0, 400);
+        };
+
+        const pageTitle = extract(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        const ogTitle = extract(/<meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["']([^"']*)/i) ||
+                        extract(/<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']og:title/i);
+        const description = extract(/<meta[^>]+(?:name|property)=["'](?:description|og:description)["'][^>]+content=["']([^"']*)/i) ||
+                            extract(/<meta[^>]+content=["']([^"']*)["'][^>]+(?:name|property)=["'](?:description|og:description)/i);
+        const keywords = extract(/<meta[^>]+name=["']keywords["'][^>]+content=["']([^"']*)/i);
+
+        const data = {
+            title: pageTitle || ogTitle || '',
+            description: description || '',
+            keywords: keywords || '',
+            savedAt: Date.now()
+        };
+
         const index = (cached.bookmarkMetaCacheIndex || []).filter(item => item !== key);
         index.push(key);
         const expired = index.slice(0, Math.max(0, index.length - 200));
+
         await chrome.storage.local.set({ [key]: data, bookmarkMetaCacheIndex: index.slice(-200) });
-        if (expired.length) await chrome.storage.local.remove(expired);
+        if (expired.length) {
+            await chrome.storage.local.remove(expired).catch(() => {});
+        }
+
         return { ...data, cached: false };
-    } finally { clearTimeout(timer); }
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// ── メタデータ取得 直列キュー（大量選択時の省エネ制御） ─────────────
+// エディタ側 BackgroundBatchQueue が 3 並列で msg を送っても、ここで1本に直列化し:
+//   ・実ネットワーク通信(キャッシュ未ヒット)は常に1件のみ走る
+//   ・非キャッシュ取得後は最低 META_MIN_GAP_MS 間隔、同一ドメインは翌回まで META_DOMAIN_GAP_MS あける
+//   ・同一 URL の重複リクエストは同一の実行結果を共有
+// キャッシュヒット(7日TTL)は待ち時間ゼロなので、2回目以降の一括分析は高速。
+let metaChain = Promise.resolve();
+const metaInflight = new Map();
+const metaDomainSeen = new Set();
+const META_MIN_GAP_MS = 250;
+const META_DOMAIN_GAP_MS = 800;
+
+function enqueueBookmarkMetadata(rawUrl) {
+    const key = String(rawUrl || '');
+    if (metaInflight.has(key)) return metaInflight.get(key);
+
+    const promise = (metaChain = metaChain.then(async () => {
+        let host = '';
+        try { host = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, ''); } catch {}
+
+        let result = null;
+        try {
+            result = await fetchBookmarkMetadata(rawUrl);
+        } catch (e) {
+            result = { error: e?.message || String(e) };
+        }
+
+        // 実通信が発生した場合だけ間隔を空ける（キャッシュヒットは連続処理OK）
+        if (result && !result.cached && !result.error) {
+            const hold = metaDomainSeen.has(host) ? META_DOMAIN_GAP_MS : META_MIN_GAP_MS;
+            if (host) metaDomainSeen.add(host);
+            if (hold > 0) {
+                await new Promise(r => setTimeout(r, hold)).catch(() => {});
+            }
+        }
+        return result;
+    }));
+
+    metaInflight.set(key, promise);
+    const settle = () => metaInflight.delete(key);
+    promise.then(settle, settle);
+    return promise;
 }
 
 // ── messages from popup / pages ────────────────────────────────
@@ -329,9 +519,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
         try {
             switch (message?.type) {
-                case 'bookmark-metadata':
-                    sendResponse({ ok: true, metadata: await fetchBookmarkMetadata(message.url) });
+                case 'bookmark-metadata': {
+                    const out = await enqueueBookmarkMetadata(message.url);
+                    if (out?.error) throw new Error(out.error);
+                    sendResponse({ ok: true, metadata: out });
                     break;
+                }
 
                 case 'notify':
                     await notify(message.title, message.message);
