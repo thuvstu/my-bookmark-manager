@@ -374,6 +374,133 @@ async function xImportLiked(posts) {
     return { ok: true, added, count: next.length };
 }
 
+// ── ニコニコ動画 「いいね！」コレクター ────────────────────────────
+// nico-collector.js から届く「いいね！付け/解除」を chrome.storage.local へ追記保存する。
+// YouTube版（ytLiked）・X版（xLiked）と同構造。エクスポートはポップアップ側で行う。
+const NICO_LIKED_KEY = 'nicoLiked';
+const NICO_LIKED_LIMIT = 5000;
+
+async function getNicoLiked() {
+    const { [NICO_LIKED_KEY]: list } = await chrome.storage.local.get(NICO_LIKED_KEY);
+    return Array.isArray(list) ? list : [];
+}
+
+async function saveNicoLiked(list) {
+    // 上限超過時は古いものから切り捨てる
+    const capped = list.length > NICO_LIKED_LIMIT
+        ? list.slice(list.length - NICO_LIKED_LIMIT)
+        : list;
+    await chrome.storage.local.set({ [NICO_LIKED_KEY]: capped });
+}
+
+async function nicoAddLiked(video) {
+    if (!video?.id) return { ok: false };
+    const list = await getNicoLiked();
+    const existing = list.find(v => v.id === video.id);
+    if (existing) {
+        existing.title = video.title || existing.title;
+        existing.channel = video.channel || existing.channel;
+        existing.url = video.url || existing.url;
+        existing.thumb = video.thumb || existing.thumb;
+        existing.likedAt = video.likedAt || Date.now();
+    } else {
+        list.push({
+            id: video.id,
+            title: video.title || 'Untitled',
+            channel: video.channel || '',
+            url: video.url || `https://www.nicovideo.jp/watch/${video.id}`,
+            thumb: video.thumb || '',
+            likedAt: video.likedAt || Date.now()
+        });
+    }
+    await saveNicoLiked(list);
+    await updateStat('nicoCollected', 0);
+    return { ok: true, count: list.length };
+}
+
+async function nicoRemoveLiked(video) {
+    if (!video?.id) return { ok: false };
+    const next = (await getNicoLiked()).filter(v => v.id !== video.id);
+    await saveNicoLiked(next);
+    return { ok: true, count: next.length };
+}
+
+// 「いいね！」履歴ページ等から複数件をまとめて取り込む（重複は統合）
+async function nicoImportLiked(videos) {
+    if (!Array.isArray(videos) || !videos.length) return { ok: false, error: '動画がありません' };
+    const list = await getNicoLiked();
+    const byId = new Map(list.map(v => [v.id, v]));
+    let added = 0;
+    for (const video of videos) {
+        if (!video?.id) continue;
+        if (byId.has(video.id)) {
+            const e = byId.get(video.id);
+            e.title = video.title || e.title;
+            e.channel = video.channel || e.channel;
+            e.url = video.url || e.url;
+            e.thumb = video.thumb || e.thumb;
+        } else {
+            byId.set(video.id, {
+                id: video.id,
+                title: video.title || 'Untitled',
+                channel: video.channel || '',
+                url: video.url || `https://www.nicovideo.jp/watch/${video.id}`,
+                thumb: video.thumb || '',
+                likedAt: video.likedAt || Date.now()
+            });
+            added += 1;
+        }
+    }
+    const next = [...byId.values()];
+    await saveNicoLiked(next);
+    await updateStat('nicoCollected', 0);
+    return { ok: true, added, count: next.length };
+}
+
+// ── サイト訪問記録（自前実装台帳） ────────────────────────────────
+// sitevisit.js から届く訪問を chrome.storage.local の siteVisits へ保存する。
+// 履歴API（chrome.history）は使わず、記録はローカルのみ。同じURLの連続記録は60秒以内を1件に畳む。
+const SITE_VISITS_KEY = 'siteVisits';
+const SITE_VISITS_LIMIT = 5000;
+const SITE_VISIT_DEDUPE_MS = 60000;
+
+async function getSiteVisits() {
+    const { [SITE_VISITS_KEY]: list } = await chrome.storage.local.get(SITE_VISITS_KEY);
+    return Array.isArray(list) ? list : [];
+}
+
+async function saveSiteVisits(list) {
+    const capped = list.length > SITE_VISITS_LIMIT
+        ? list.slice(list.length - SITE_VISITS_LIMIT)
+        : list;
+    await chrome.storage.local.set({ [SITE_VISITS_KEY]: capped });
+}
+
+async function recordSiteVisit(visit) {
+    if (!visit?.url || !/^https?:/i.test(visit.url)) return { ok: false };
+    const { siteVisitEnabled } = await chrome.storage.local.get('siteVisitEnabled');
+    if (siteVisitEnabled === false) return { ok: false, disabled: true };
+
+    const list = await getSiteVisits();
+    const now = Date.now();
+    const last = list[list.length - 1];
+    if (last && last.url === visit.url && now - last.ts < SITE_VISIT_DEDUPE_MS) {
+        last.ts = now;
+        if (visit.title) last.title = visit.title;
+        await saveSiteVisits(list);
+        return { ok: true, count: list.length, dedup: true };
+    }
+
+    let host = visit.host || '';
+    if (!host) {
+        try { host = new URL(visit.url).hostname; } catch { host = ''; }
+    }
+    list.push({ url: visit.url, host, title: String(visit.title || '').slice(0, 300), ts: now });
+    await saveSiteVisits(list);
+    await updateStat('siteVisits', 1);
+    return { ok: true, count: list.length };
+}
+
 // P0安全性: localhost / プライベートIP / 内部ホストを厳格に拒否する (SSRF防止)
 function isPrivateHost(hostname) {
     const h = String(hostname || '').toLowerCase().trim();
@@ -667,6 +794,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
                 case 'x-clear':
                     await saveXLiked([]);
+                    sendResponse({ ok: true });
+                    break;
+
+                // ── ニコニコ動画 「いいね！」コレクター ──
+                case 'nico-liked':
+                    sendResponse(await nicoAddLiked(message.video));
+                    break;
+
+                case 'nico-unliked':
+                    sendResponse(await nicoRemoveLiked(message.video));
+                    break;
+
+                case 'nico-import':
+                    sendResponse(await nicoImportLiked(message.videos));
+                    break;
+
+                case 'nico-list':
+                    sendResponse({ ok: true, videos: await getNicoLiked() });
+                    break;
+
+                case 'nico-clear':
+                    await saveNicoLiked([]);
+                    sendResponse({ ok: true });
+                    break;
+
+                // ── サイト訪問記録（自前台帳） ──
+                case 'site-visit':
+                    sendResponse(await recordSiteVisit(message.visit));
+                    break;
+
+                case 'site-visits-list':
+                    sendResponse({ ok: true, visits: await getSiteVisits() });
+                    break;
+
+                case 'site-visits-clear':
+                    await saveSiteVisits([]);
                     sendResponse({ ok: true });
                     break;
 

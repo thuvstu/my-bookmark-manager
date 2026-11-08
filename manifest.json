@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Bookmark Suite",
   "version": "5.0.0",
-  "description": "ブックマーク統合スイート: フルエディタ / マージ・最適化、バックアップ掃除、YouTube高評価コレクター、URL浄化",
+  "description": "ブックマーク統合スイート: フルエディタ / マージ・最適化、バックアップ掃除、YouTube・X・ニコニコ動画のいいねコレクター、サイト訪問記録、URL浄化",
   "minimum_chrome_version": "120",
   "icons": {
     "16": "icons/icon16.png",
@@ -73,6 +73,27 @@
       ],
       "js": [
         "x-collector.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "*://nicovideo.jp/*",
+        "*://*.nicovideo.jp/*"
+      ],
+      "js": [
+        "nico-collector.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "*://*/*"
+      ],
+      "js": [
+        "sitevisit.js"
       ],
       "run_at": "document_idle",
       "all_frames": false

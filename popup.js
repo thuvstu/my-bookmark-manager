@@ -226,8 +226,8 @@ async function saveSettings() {
       viewIds.forEach(v => el(v).classList.remove('active'));
       el(tid).classList.add('active');
       el(viewIds[i]).classList.add('active');
-      if (i === 2) renderStats();
-      if (i === 1) { renderYtLiked(); renderXLiked(); }
+      if (i === 2) { renderStats(); renderSiteVisits(); }
+      if (i === 1) { renderYtLiked(); renderXLiked(); renderNicoLiked(); }
     });
   });
 
@@ -321,6 +321,18 @@ async function ytImport() {
   el('btn-x-export-json').addEventListener('click', xExportJson);
   el('btn-x-export-html').addEventListener('click', xExportHtml);
   el('btn-x-clear').addEventListener('click', xClear);
+  el('btn-nico-save-current').addEventListener('click', nicoSaveCurrent);
+  el('btn-nico-import').addEventListener('click', nicoImport);
+  el('btn-nico-export-json').addEventListener('click', nicoExportJson);
+  el('btn-nico-export-html').addEventListener('click', nicoExportHtml);
+  el('btn-nico-clear').addEventListener('click', nicoClear);
+  el('btn-sv-export-json').addEventListener('click', svExportJson);
+  el('btn-sv-export-html').addEventListener('click', svExportHtml);
+  el('btn-sv-clear').addEventListener('click', svClear);
+  el('cfg-site-visit').addEventListener('change', (e) => {
+    chrome.storage.local.set({ siteVisitEnabled: e.target.checked });
+    setStatus(e.target.checked ? 'サイト訪問記録をONにしました' : 'サイト訪問記録をOFFにしました（新規記録は止まります）');
+  });
   el('btn-stats-reset').addEventListener('click', resetStats);
 
   // ── スイートヘッダー ──
@@ -827,6 +839,197 @@ async function xClear() {
 }
 
 /* ═══════════════════════════════════════════════════
+   ニコニコ動画 「いいね！」コレクター（ポップアップ側）
+   YouTube/X版と同構造。収集本体は nico-collector.js。
+   保存実体は background が chrome.storage.local の nicoLiked に持つ。
+   ═══════════════════════════════════════════════════ */
+
+async function nicoList() {
+  const r = await chrome.runtime.sendMessage({ type: 'nico-list' });
+  return r?.videos || [];
+}
+
+async function renderNicoLiked() {
+  const listEl = el('nico-list');
+  const countEl = el('nico-count');
+  if (!listEl) return;
+  try {
+    const videos = await nicoList();
+    if (countEl) countEl.textContent = videos.length.toLocaleString() + ' 件';
+    if (!videos.length) {
+      listEl.innerHTML = '<p class="note">なし（ニコニコ動画に「いいね！」を付けると自動で保存されます）</p>';
+      return;
+    }
+    listEl.innerHTML = videos.slice(-50).reverse().map(v => {
+      const date = v.likedAt ? new Date(v.likedAt).toLocaleString() : '';
+      return '<div style="padding:3px 0;border-bottom:1px solid var(--bdr);">' +
+        '<a href="' + escapeHtml(v.url) + '" target="_blank" rel="noopener" style="color:var(--accent);">' + escapeHtml(v.title || v.id) + '</a>' +
+        (v.channel ? '<br><span style="font-size:10px;color:var(--sub);">' + escapeHtml(v.channel) + '</span>' : '') +
+        (date ? '<br><span style="font-size:10px;color:var(--sub);">' + date + '</span>' : '') + '</div>';
+    }).join('');
+  } catch (e) {
+    listEl.innerHTML = '<p class="note">読み込み失敗: ' + escapeHtml(e.message) + '</p>';
+  }
+}
+
+async function nicoSaveCurrent() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const url = tab?.url || '';
+  const m = url.match(/\/watch\/([A-Za-z]{1,4}\d{3,})/);
+  if (!m) { setStatus('ニコニコ動画の視聴ページを開いてください'); return; }
+  const id = m[1].toLowerCase();
+  const r = await chrome.runtime.sendMessage({
+    type: 'nico-liked',
+    video: { id, title: tab.title || id, channel: '', url: 'https://www.nicovideo.jp/watch/' + id, likedAt: Date.now() }
+  });
+  setStatus(r?.ok ? '保存しました（' + (r.count || 0) + '件）' : '保存に失敗しました');
+  renderNicoLiked();
+}
+
+async function nicoImport() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id || !/nicovideo\.jp/.test(tab.url || '')) {
+    setStatus('先にnicovideo.jpの「いいね！」履歴ページ（マイページ → いいね！履歴）を開いてください');
+    return;
+  }
+  setStatus('いいね！履歴を取り込み中...');
+  try {
+    const r = await new Promise((resolve, reject) => {
+      chrome.tabs.sendMessage(tab.id, { type: 'nico-collect-page' }, (resp) => {
+        if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+        resolve(resp);
+      });
+    });
+    if (!r?.ok) { setStatus('取り込み失敗: ' + (r?.error || '不明')); return; }
+    setStatus('取り込み完了: ページ ' + (r.imported || 0) + '件 / 保存済み ' + (r.total || 0) + '件');
+    renderNicoLiked();
+  } catch (e) {
+    setStatus('取り込み失敗: ' + e.message + '（拡張を再読み込みしてから試してください）');
+  }
+}
+
+async function nicoExportJson() {
+  const videos = await nicoList();
+  if (!videos.length) { setStatus('保存データがありません'); return; }
+  nicoDownload('nicovideo_liked_' + new Date().toISOString().slice(0, 10) + '.json',
+    JSON.stringify({ exportedAt: new Date().toLocaleString(), count: videos.length, videos }, null, 2),
+    'application/json');
+  setStatus('JSONを保存しました（' + videos.length + '件）');
+}
+
+async function nicoExportHtml() {
+  const videos = await nicoList();
+  if (!videos.length) { setStatus('保存データがありません'); return; }
+  let h = '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n';
+  h += '    <DT><H3>Nicovideo Liked (' + new Date().toISOString().slice(0, 10) + ')</H3>\n    <DL><p>\n';
+  for (const v of videos) h += '        <DT><A HREF="' + escapeHtml(v.url) + '" ADD_DATE="' + Math.floor((v.likedAt || Date.now()) / 1000) + '">' + escapeHtml(v.title || v.id) + '</A>\n';
+  h += '    </DL><p>\n</DL><p>';
+  nicoDownload('nicovideo_liked_' + new Date().toISOString().slice(0, 10) + '.html', h, 'text/html');
+  setStatus('HTMLを保存しました（' + videos.length + '件）');
+}
+
+// X版の xDownload と同じ理由で薄いラッパーにした（実体は ytDownload 流用）
+function nicoDownload(filename, content, type) {
+  const a = document.createElement('a');
+  const url = createBlob(content, type);
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+}
+
+async function nicoClear() {
+  if (!confirm('保存済みのニコニコ動画いいねデータをすべて削除しますか？')) return;
+  await chrome.runtime.sendMessage({ type: 'nico-clear' });
+  setStatus('削除しました');
+  renderNicoLiked();
+}
+
+/* ═══════════════════════════════════════════════════
+   サイト訪問記録（ポップアップ側）
+   収集本体は sitevisit.js（content script）。自前台帳は background が siteVisits に持つ。
+   ═══════════════════════════════════════════════════ */
+
+async function svList() {
+  const r = await chrome.runtime.sendMessage({ type: 'site-visits-list' });
+  return r?.visits || [];
+}
+
+async function renderSiteVisits() {
+  const listEl = el('sv-list');
+  const countEl = el('sv-count');
+  if (!listEl) return;
+  try {
+    const { siteVisitEnabled } = await chrome.storage.local.get('siteVisitEnabled');
+    const toggle = el('cfg-site-visit');
+    if (toggle) toggle.checked = siteVisitEnabled !== false;
+
+    const visits = await svList();
+    if (countEl) countEl.textContent = visits.length.toLocaleString() + ' 件';
+    if (!visits.length) {
+      listEl.innerHTML = '<p class="note">なし（ページを開くと自動で記録されます）</p>';
+      return;
+    }
+    // ホスト別集計（回数降順・最終時刻つき）
+    const byHost = new Map();
+    for (const v of visits) {
+      const h = v.host || '(不明)';
+      const cur = byHost.get(h) || { count: 0, last: 0 };
+      cur.count++;
+      if ((v.ts || 0) > cur.last) cur.last = v.ts || 0;
+      byHost.set(h, cur);
+    }
+    const top = [...byHost.entries()].sort((a, b) => b[1].count - a[1].count).slice(0, 20);
+    listEl.innerHTML = top.map(([host, st]) =>
+      '<div style="padding:3px 0;border-bottom:1px solid var(--bdr);">' +
+      '<b>' + escapeHtml(host) + '</b> — ' + st.count.toLocaleString() + '回' +
+      (st.last ? '<br><span style="font-size:10px;color:var(--sub);">最終 ' + new Date(st.last).toLocaleString() + '</span>' : '') +
+      '</div>'
+    ).join('');
+  } catch (e) {
+    listEl.innerHTML = '<p class="note">読み込み失敗: ' + escapeHtml(e.message) + '</p>';
+  }
+}
+
+async function svExportJson() {
+  const visits = await svList();
+  if (!visits.length) { setStatus('記録がありません'); return; }
+  nicoDownload('site_visits_' + new Date().toISOString().slice(0, 10) + '.json',
+    JSON.stringify({ exportedAt: new Date().toLocaleString(), count: visits.length, visits }, null, 2),
+    'application/json');
+  setStatus('JSONを保存しました（' + visits.length + '件）');
+}
+
+// ホスト別のフォルダ付き Netscape ブックマークHTML（ブックマークマネージャへそのまま取り込み可）
+async function svExportHtml() {
+  const visits = await svList();
+  if (!visits.length) { setStatus('記録がありません'); return; }
+  const byHost = new Map();
+  for (const v of visits) {
+    const h = v.host || '(不明)';
+    if (!byHost.has(h)) byHost.set(h, []);
+    byHost.get(h).push(v);
+  }
+  let h = '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n';
+  h += '    <DT><H3>Site Visits (' + new Date().toISOString().slice(0, 10) + ')</H3>\n    <DL><p>\n';
+  for (const [host, list] of [...byHost.entries()].sort((a, b) => b[1].length - a[1].length)) {
+    h += '        <DT><H3>' + escapeHtml(host) + ' (' + list.length + ')</H3>\n        <DL><p>\n';
+    for (const v of list) h += '            <DT><A HREF="' + escapeHtml(v.url) + '" ADD_DATE="' + Math.floor((v.ts || Date.now()) / 1000) + '">' + escapeHtml(v.title || v.url) + '</A>\n';
+    h += '        </DL><p>\n';
+  }
+  h += '    </DL><p>\n</DL><p>';
+  nicoDownload('site_visits_' + new Date().toISOString().slice(0, 10) + '.html', h, 'text/html');
+  setStatus('HTMLを保存しました（' + visits.length + '件・ホスト別）');
+}
+
+async function svClear() {
+  if (!confirm('保存済みのサイト訪問記録をすべて削除しますか？')) return;
+  await chrome.runtime.sendMessage({ type: 'site-visits-clear' });
+  setStatus('削除しました');
+  renderSiteVisits();
+}
+
+/* ═══════════════════════════════════════════════════
    統計タブ
    ═══════════════════════════════════════════════════ */
 
@@ -837,6 +1040,7 @@ async function renderStats() {
   el('stat-hs-total').textContent = (s.hsTotal || 0).toLocaleString();
   el('stat-yt-collected').textContent = (s.ytCollected || 0).toLocaleString();
   el('stat-x-collected').textContent = (s.xCollected || 0).toLocaleString();
+  el('stat-nico-collected').textContent = (s.nicoCollected || 0).toLocaleString();
   el('stat-url-cleaned').textContent = (s.urlCleaned || 0).toLocaleString();
   el('stat-runs').textContent = (s.runs || 0).toLocaleString();
 
