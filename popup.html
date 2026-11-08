@@ -731,6 +731,10 @@
             <div class="btn-row">
                 <button id="btn-x-import" class="action-btn btn-purple">📥 既存リストを取り込む</button>
             </div>
+            <div class="btn-row">
+                <button id="btn-x-diagnose" class="action-btn btn-blue">🔍 診断</button>
+            </div>
+            <div id="x-diag" style="margin-top:8px;font-size:11px;"></div>
             <div id="x-list" style="margin-top:8px;font-size:11px;max-height:180px;overflow-y:auto;"><p class="note">なし</p></div>
         </div>
         <div class="panel">
@@ -743,7 +747,11 @@
             <div class="btn-row">
                 <button id="btn-nico-import" class="action-btn btn-purple">📥 既存リストを取り込む</button>
             </div>
-            <p class="note">既存のいいねを取り込むには、ニコニコの「いいね！」履歴ページ（マイページ →「いいね！」履歴）を開いてから上のボタンを押してください。ページが自動でスクロールして読み込みます（そのタブを表示したままにしてください）。※ニコニコの仕様で履歴は一般会員は直近50件・プレミアム会員は1600件まで表示され、それより古いものはニコニコ側でも復元できません。</p>
+            <div class="btn-row">
+                <button id="btn-nico-diagnose" class="action-btn btn-blue">🔍 診断</button>
+            </div>
+            <div id="nico-diag" style="margin-top:8px;font-size:11px;"></div>
+            <p class="note">既存のいいねはニコニコのいいね履歴API（<code>nvapi.nicovideo.jp</code>）で直接取り込むので、nicovideo.jp のどのページからでも押せます（ログイン必須）。ページ側の「いいね！」履歴は一般会員は直近50件・プレミアム会員は1600件まで表示され、それより古いものはニコニコ側でも復元できません。</p>
             <div id="nico-list" style="margin-top:8px;font-size:11px;max-height:180px;overflow-y:auto;"><p class="note">なし</p></div>
         </div>
         <div class="panel">

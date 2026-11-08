@@ -318,11 +318,13 @@ async function ytImport() {
   el('btn-yt-export-html').addEventListener('click', ytExportHtml);
   el('btn-yt-clear').addEventListener('click', ytClear);
   el('btn-x-import').addEventListener('click', xImport);
+  el('btn-x-diagnose').addEventListener('click', xDiagnose);
   el('btn-x-export-json').addEventListener('click', xExportJson);
   el('btn-x-export-html').addEventListener('click', xExportHtml);
   el('btn-x-clear').addEventListener('click', xClear);
   el('btn-nico-save-current').addEventListener('click', nicoSaveCurrent);
   el('btn-nico-import').addEventListener('click', nicoImport);
+  el('btn-nico-diagnose').addEventListener('click', nicoDiagnose);
   el('btn-nico-export-json').addEventListener('click', nicoExportJson);
   el('btn-nico-export-html').addEventListener('click', nicoExportHtml);
   el('btn-nico-clear').addEventListener('click', nicoClear);
@@ -1027,6 +1029,44 @@ async function svClear() {
   await chrome.runtime.sendMessage({ type: 'site-visits-clear' });
   setStatus('削除しました');
   renderSiteVisits();
+}
+
+/* ═══════════════════════════════════════════════════
+   コレクター診断（現在開いているタブに問い合わせる）
+   ═══════════════════════════════════════════════════ */
+
+async function diagnoseTab(type, diagElId, urlRe, guide) {
+  const diagEl = el(diagElId);
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id || !urlRe.test(tab.url || '')) {
+    setStatus('先に' + guide + 'を開いてください');
+    return;
+  }
+  setStatus('診断中...');
+  try {
+    const r = await new Promise((resolve, reject) => {
+      chrome.tabs.sendMessage(tab.id, { type }, (resp) => {
+        if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+        resolve(resp);
+      });
+    });
+    if (!r) { setStatus('診断失敗: 応答がありません（拡張を再読み込みしてページを再読込）'); return; }
+    if (diagEl) {
+      diagEl.innerHTML = '<p class="note">' + escapeHtml(r.verdict || (r.ok ? '診断完了' : ('エラー: ' + (r.error || '不明')))) + '</p>';
+    }
+    console.info('[diagnose]', r);
+    setStatus(r.ok ? '診断完了（詳しくはコンソール参照）' : '診断エラー: ' + (r.error || '不明'));
+  } catch (e) {
+    setStatus('診断失敗: ' + e.message + '（拡張を再読み込みしてから試してください）');
+  }
+}
+
+function xDiagnose() {
+  return diagnoseTab('x-diagnose', 'x-diag', /^(https?:\/\/)?(www\.)?(x\.com|twitter\.com)/, 'x.com のページ（タイムライン等）');
+}
+
+function nicoDiagnose() {
+  return diagnoseTab('nico-diagnose', 'nico-diag', /nicovideo\.jp/, 'nicovideo.jp のページ（視聴ページ等）');
 }
 
 /* ═══════════════════════════════════════════════════

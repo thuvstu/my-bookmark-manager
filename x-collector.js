@@ -69,21 +69,36 @@
     send('x-liked', info);
   };
 
-  // いいねボタンが属するアクションバー（div[role="group"]）。テストIDは like ↔ unlike で切替わる
+  // いいね要素は <div data-testid="like|unlike" role="button">（<button> ではない！）
+  // つまり `button[data-testid]` だと永遠に一致しない。要素そのもので拾うこと。
+  const LIKE_TESTID = '[data-testid="like"], [data-testid="unlike"]';
+  const LIKE_SELECTOR =
+    '[data-testid="like"], [data-testid="unlike"], [role="button"][aria-label*=" Like"], [role="button"][aria-label*="いいね"]';
+
+  // いいねボタンが属するアクションバー（div[role="group"]）。状態は like ↔ unlike の有無で判定する
   const likeGroupOf = (article) => article?.querySelector('div[role="group"]');
   const groupState = (group) => {
-    if (group?.querySelector('button[data-testid="unlike"]')) return true;
-    if (group?.querySelector('button[data-testid="like"]')) return false;
+    if (!group) return null;
+    if (group.querySelector('[data-testid="unlike"]')) return true;
+    if (group.querySelector('[data-testid="like"]')) return false;
+    // aria-label フォールバック: "131310 Likes. Liked" vs "131310 Likes. Like"
+    let sawLikeLabel = false;
+    for (const el of group.querySelectorAll('[aria-label]')) {
+      const label = el.getAttribute('aria-label') || '';
+      if (/Likes/i.test(label) && /\bLiked\b/i.test(label)) return true;
+      if (/Likes/i.test(label) && /\bLike\b/i.test(label)) sawLikeLabel = true;
+    }
+    if (sawLikeLabel) return false;
     return null;
   };
 
   // いいねボタンのクリックを捕捉（イベント委譲で SPA 遷移後も追随）
   document.addEventListener('click', (event) => {
-    const button = event.target.closest?.('button[data-testid="like"], button[data-testid="unlike"]');
-    if (!button) return;
+    const target = event.target.closest?.(LIKE_SELECTOR);
+    if (!target) return;
 
-    const clickedTestId = button.getAttribute('data-testid');
-    let article = button.closest?.('article[data-testid="tweet"], article');
+    const clickedTestId = target.getAttribute('data-testid') || '';
+    let article = target.closest?.('article[data-testid="tweet"], article');
     let id = getStatusIdFromArticle(article)?.id || '';
     if (!id) return;
 
@@ -161,5 +176,34 @@
       }
     })();
     return true;
+  });
+
+  // 診断（ポップアップの「🔍 診断」ボタン用）。現在のページでいいね要素が見えるかを返す。
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type !== 'x-diagnose') return false;
+    try {
+      const likeEls = document.querySelectorAll(LIKE_TESTID);
+      const articles = document.querySelectorAll('article[data-testid="tweet"], article');
+      let idsFound = 0;
+      for (const a of articles) { if (getStatusIdFromArticle(a)?.id) idsFound++; }
+      const sample = likeEls[0] ? {
+        tag: likeEls[0].tagName,
+        testid: likeEls[0].getAttribute('data-testid') || '',
+        ariaLabel: (likeEls[0].getAttribute('aria-label') || '').slice(0, 80)
+      } : null;
+      sendResponse({
+        ok: true,
+        url: location.href,
+        likeElements: likeEls.length,
+        articles: articles.length,
+        idsFound,
+        sample,
+        verdict: likeEls.length ? '👍 いいね要素を検出。クリック収集が動くはずです。'
+          : '✋ いいね要素が見つかりません。このページにポストが無いか、XのDOMが変わっています。'
+      });
+    } catch (e) {
+      sendResponse({ ok: false, error: e.message });
+    }
+    return false;
   });
 })();
