@@ -724,13 +724,28 @@
             <div id="yt-list" style="margin-top:8px;font-size:11px;max-height:180px;overflow-y:auto;"><p class="note">なし</p></div>
         </div>
         <div class="panel">
+            <h2>❤️ X (Twitter) いいねコレクター</h2>
+            <p class="note">X のポストに「いいね」を付けると、その瞬間にローカル台帳（chrome.storage.local）へ自動記録します（いいねを外すと台帳からも解除されます）。既に付けてある「いいね」を一括取り込むには、X の「いいね」ページ（<code>x.com/ユーザー名/likes</code>）を開いてから下のボタンを押してください。ページが自動でスクロールして読み込みます（そのタブを表示したままにしてください）。</p>
+            <p class="note">※X の仕様で「いいね」一覧（Likes）は本人にしか見えないため、取り込みには自分の Likes ページが必要です。また YouTube と同様、自分の Like 履歴が外部送信されることはありません。</p>
+            <div class="stat-row"><span class="stat-label">保存済み</span><span class="stat-value" id="x-count">0 件</span></div>
+            <div class="btn-row">
+                <button id="btn-x-import" class="action-btn btn-purple">📥 既存リストを取り込む</button>
+            </div>
+            <div id="x-list" style="margin-top:8px;font-size:11px;max-height:180px;overflow-y:auto;"><p class="note">なし</p></div>
+        </div>
+        <div class="panel">
             <h2>💾 ファイルとして保存</h2>
             <div class="btn-row">
                 <button id="btn-yt-export-json" class="action-btn btn-blue">📄 JSON</button>
                 <button id="btn-yt-export-html" class="action-btn btn-green">🌐 HTML</button>
             </div>
             <div class="btn-row">
+                <button id="btn-x-export-json" class="action-btn btn-blue">📄 JSON (X)</button>
+                <button id="btn-x-export-html" class="action-btn btn-green">🌐 HTML (X)</button>
+            </div>
+            <div class="btn-row">
                 <button id="btn-yt-clear" class="action-btn btn-red">🗑️ すべて削除</button>
+                <button id="btn-x-clear" class="action-btn btn-red">🗑️ すべて削除 (X)</button>
             </div>
         </div>
     </div>
@@ -749,6 +764,9 @@
 
                 <div class="stat-item"><span class="stat-num" id="stat-yt-collected">0</span><span
                         class="stat-desc">YT高評価収集</span></div>
+
+                <div class="stat-item"><span class="stat-num" id="stat-x-collected">0</span><span
+                        class="stat-desc">Xいいね収集</span></div>
 
                 <div class="stat-item"><span class="stat-num" id="stat-url-cleaned">0</span><span
                         class="stat-desc">URL浄化</span></div>

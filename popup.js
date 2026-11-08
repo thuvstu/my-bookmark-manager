@@ -227,7 +227,7 @@ async function saveSettings() {
       el(tid).classList.add('active');
       el(viewIds[i]).classList.add('active');
       if (i === 2) renderStats();
-      if (i === 1) renderYtLiked();
+      if (i === 1) { renderYtLiked(); renderXLiked(); }
     });
   });
 
@@ -317,6 +317,10 @@ async function ytImport() {
   el('btn-yt-export-json').addEventListener('click', ytExportJson);
   el('btn-yt-export-html').addEventListener('click', ytExportHtml);
   el('btn-yt-clear').addEventListener('click', ytClear);
+  el('btn-x-import').addEventListener('click', xImport);
+  el('btn-x-export-json').addEventListener('click', xExportJson);
+  el('btn-x-export-html').addEventListener('click', xExportHtml);
+  el('btn-x-clear').addEventListener('click', xClear);
   el('btn-stats-reset').addEventListener('click', resetStats);
 
   // ── スイートヘッダー ──
@@ -729,6 +733,100 @@ async function ytClear() {
 }
 
 /* ═══════════════════════════════════════════════════
+   X (Twitter) いいねコレクター（ポップアップ側）
+   YouTube版と同構造。収集本体は x-collector.js。
+   保存実体は background が chrome.storage.local の xLiked に持つ。
+   ═══════════════════════════════════════════════════ */
+
+async function xList() {
+  const r = await chrome.runtime.sendMessage({ type: 'x-list' });
+  return r?.posts || [];
+}
+
+async function renderXLiked() {
+  const listEl = el('x-list');
+  const countEl = el('x-count');
+  if (!listEl) return;
+  try {
+    const posts = await xList();
+    if (countEl) countEl.textContent = posts.length.toLocaleString() + ' 件';
+    if (!posts.length) {
+      listEl.innerHTML = '<p class="note">なし（X でポストに「いいね」を付けると自動で保存されます）</p>';
+      return;
+    }
+    listEl.innerHTML = posts.slice(-50).reverse().map(v => {
+      const date = v.likedAt ? new Date(v.likedAt).toLocaleString() : '';
+      return '<div style="padding:3px 0;border-bottom:1px solid var(--bdr);">' +
+        '<a href="' + escapeHtml(v.url) + '" target="_blank" rel="noopener" style="color:var(--accent);">' + escapeHtml(v.title || v.id) + '</a>' +
+        (v.channel ? '<br><span style="font-size:10px;color:var(--sub);">' + escapeHtml(v.channel) + '</span>' : '') +
+        (date ? '<br><span style="font-size:10px;color:var(--sub);">' + date + '</span>' : '') + '</div>';
+    }).join('');
+  } catch (e) {
+    listEl.innerHTML = '<p class="note">読み込み失敗: ' + escapeHtml(e.message) + '</p>';
+  }
+}
+
+async function xImport() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id || !/^(https?:\/\/)?(www\.)?(x\.com|twitter\.com)/.test(tab.url || '')) {
+    setStatus('先に x.com の「いいね」ページ（x.com/ユーザー名/likes）を開いてください');
+    return;
+  }
+  setStatus('Xのいいねを取り込み中...');
+  try {
+    const r = await new Promise((resolve, reject) => {
+      chrome.tabs.sendMessage(tab.id, { type: 'x-collect-page' }, (resp) => {
+        if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+        resolve(resp);
+      });
+    });
+    if (!r?.ok) { setStatus('取り込み失敗: ' + (r?.error || '不明')); return; }
+    setStatus('取り込み完了: ページ ' + (r.imported || 0) + '件 / 保存済み ' + (r.total || 0) + '件');
+    renderXLiked();
+  } catch (e) {
+    setStatus('取り込み失敗: ' + e.message + '（拡張を再読み込みしてから試してください）');
+  }
+}
+
+async function xExportJson() {
+  const posts = await xList();
+  if (!posts.length) { setStatus('保存データがありません'); return; }
+  xDownload('x_liked_' + new Date().toISOString().slice(0, 10) + '.json',
+    JSON.stringify({ exportedAt: new Date().toLocaleString(), count: posts.length, posts }, null, 2),
+    'application/json');
+  setStatus('JSONを保存しました（' + posts.length + '件）');
+}
+
+async function xExportHtml() {
+  const posts = await xList();
+  if (!posts.length) { setStatus('保存データがありません'); return; }
+  let h = '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n';
+  h += '    <DT><H3>X Liked (' + new Date().toISOString().slice(0, 10) + ')</H3>\n    <DL><p>\n';
+  for (const v of posts) h += '        <DT><A HREF="' + escapeHtml(v.url) + '" ADD_DATE="' + Math.floor((v.likedAt || Date.now()) / 1000) + '">' + escapeHtml(v.title || v.id) + '</A>\n';
+  h += '    </DL><p>\n</DL><p>';
+  xDownload('x_liked_' + new Date().toISOString().slice(0, 10) + '.html', h, 'text/html');
+  setStatus('HTMLを保存しました（' + posts.length + '件）');
+}
+
+// ytDownload 直コピー（数値減らすだけなら ytDownload 流用の方が手間がないが、
+// X側の変数名を崩したくないため薄いラッパーとした）
+function xDownload(filename, content, type) {
+  const a = document.createElement('a');
+  const url = createBlob(content, type);
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+}
+
+async function xClear() {
+  if (!confirm('保存済みの X いいねデータをすべて削除しますか？')) return;
+  await chrome.runtime.sendMessage({ type: 'x-clear' });
+  setStatus('削除しました');
+  renderXLiked();
+}
+
+/* ═══════════════════════════════════════════════════
    統計タブ
    ═══════════════════════════════════════════════════ */
 
@@ -738,6 +836,7 @@ async function renderStats() {
   el('stat-bm-total').textContent = (s.bmTotal || 0).toLocaleString();
   el('stat-hs-total').textContent = (s.hsTotal || 0).toLocaleString();
   el('stat-yt-collected').textContent = (s.ytCollected || 0).toLocaleString();
+  el('stat-x-collected').textContent = (s.xCollected || 0).toLocaleString();
   el('stat-url-cleaned').textContent = (s.urlCleaned || 0).toLocaleString();
   el('stat-runs').textContent = (s.runs || 0).toLocaleString();
 

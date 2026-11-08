@@ -295,6 +295,85 @@ async function ytImportLiked(videos) {
     return { ok: true, added, count: next.length };
 }
 
+// ── X (Twitter) いいねコレクター ──────────────────────────────────
+// x-collector.js から届く「いいね付け/解除」を chrome.storage.local へ追記保存する。
+// YouTube版（ytLiked）と同構造。JSON/HTML エクスポートはポップアップ側で行う。
+const X_LIKED_KEY = 'xLiked';
+const X_LIKED_LIMIT = 5000;
+
+async function getXLiked() {
+    const { [X_LIKED_KEY]: list } = await chrome.storage.local.get(X_LIKED_KEY);
+    return Array.isArray(list) ? list : [];
+}
+
+async function saveXLiked(list) {
+    // 上限超過時は古いものから切り捨てる
+    const capped = list.length > X_LIKED_LIMIT
+        ? list.slice(list.length - X_LIKED_LIMIT)
+        : list;
+    await chrome.storage.local.set({ [X_LIKED_KEY]: capped });
+}
+
+async function xAddLiked(post) {
+    if (!post?.id) return { ok: false };
+    const list = await getXLiked();
+    const existing = list.find(v => v.id === post.id);
+    if (existing) {
+        existing.title = post.title || existing.title;
+        existing.channel = post.channel || existing.channel;
+        existing.url = post.url || existing.url;
+        existing.likedAt = post.likedAt || Date.now();
+    } else {
+        list.push({
+            id: post.id,
+            title: post.title || '(本文なし)',
+            channel: post.channel || '',
+            url: post.url || `https://x.com/i/web/status/${post.id}`,
+            likedAt: post.likedAt || Date.now()
+        });
+    }
+    await saveXLiked(list);
+    await updateStat('xCollected', 0);
+    return { ok: true, count: list.length };
+}
+
+async function xRemoveLiked(post) {
+    if (!post?.id) return { ok: false };
+    const next = (await getXLiked()).filter(v => v.id !== post.id);
+    await saveXLiked(next);
+    return { ok: true, count: next.length };
+}
+
+// 既存の「いいね」ページ等から複数件をまとめて取り込む（重複は統合）
+async function xImportLiked(posts) {
+    if (!Array.isArray(posts) || !posts.length) return { ok: false, error: 'ポストがありません' };
+    const list = await getXLiked();
+    const byId = new Map(list.map(v => [v.id, v]));
+    let added = 0;
+    for (const post of posts) {
+        if (!post?.id) continue;
+        if (byId.has(post.id)) {
+            const e = byId.get(post.id);
+            e.title = post.title || e.title;
+            e.channel = post.channel || e.channel;
+            e.url = post.url || e.url;
+        } else {
+            byId.set(post.id, {
+                id: post.id,
+                title: post.title || '(本文なし)',
+                channel: post.channel || '',
+                url: post.url || `https://x.com/i/web/status/${post.id}`,
+                likedAt: post.likedAt || Date.now()
+            });
+            added += 1;
+        }
+    }
+    const next = [...byId.values()];
+    await saveXLiked(next);
+    await updateStat('xCollected', 0);
+    return { ok: true, added, count: next.length };
+}
+
 // P0安全性: localhost / プライベートIP / 内部ホストを厳格に拒否する (SSRF防止)
 function isPrivateHost(hostname) {
     const h = String(hostname || '').toLowerCase().trim();
@@ -566,6 +645,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
                 case 'yt-clear':
                     await saveYtLiked([]);
+                    sendResponse({ ok: true });
+                    break;
+
+                // ── X (Twitter) いいねコレクター ──
+                case 'x-liked':
+                    sendResponse(await xAddLiked(message.post));
+                    break;
+
+                case 'x-unliked':
+                    sendResponse(await xRemoveLiked(message.post));
+                    break;
+
+                case 'x-import':
+                    sendResponse(await xImportLiked(message.posts));
+                    break;
+
+                case 'x-list':
+                    sendResponse({ ok: true, posts: await getXLiked() });
+                    break;
+
+                case 'x-clear':
+                    await saveXLiked([]);
                     sendResponse({ ok: true });
                     break;
 
