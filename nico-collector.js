@@ -88,12 +88,15 @@
     send('nico-liked', buildVideo(id, t || id, getUploader(), { thumb: ogImage() }));
   };
 
+  let lastApiAt = 0;
+
   // ── 経路1: MAINワールド傍受（nico-main.js からの通知） ──────────
   window.addEventListener('message', (e) => {
     const d = e?.data;
     if (!d || d.source !== 'nico-collector') return;
     const id = String(d.videoId || '').toLowerCase();
     if (!id) return;
+    lastApiAt = Date.now();
     if (d.kind === 'like') {
       if (id === currentWatchId()) sendCurrent(id);
       else send('nico-liked', buildVideo(id, id, ''));
@@ -104,13 +107,26 @@
 
   // ── 経路2: DOMクリック（フォールバック） ────────────────────────
   const LIKE_SELECTOR = [
+    'button[data-element-name="like"]',
     'button[aria-label*="いいね"], [role="button"][aria-label*="いいね"]',
     '[data-testid*="like" i], [class*="like" i], [class*="Like"]',
     'button[aria-label*="イイネ"], [aria-label*="イイネ"]'
   ].join(', ');
 
+  // 現行UI: <button data-element-name="like" data-element-params='{"current":true}'>
+  const likeButtonNow = () => document.querySelector('button[data-element-name="like"]');
+  const paramsState = (button) => {
+    try {
+      const p = JSON.parse(button?.getAttribute?.('data-element-params') || 'null');
+      if (p && typeof p.current === 'boolean') return p.current;
+    } catch { /* ignore */ }
+    return null;
+  };
+
   const isLiked = (button) => {
     if (!button) return false;
+    const ps = paramsState(button);
+    if (ps !== null) return ps;
     if (button.getAttribute?.('aria-pressed') === 'true') return true;
     const label = button.getAttribute?.('aria-label') || '';
     if (/解除|取り消し|いいね済/.test(label)) return true;
@@ -135,10 +151,13 @@
 
     const before = isLiked(button);
     const started = Date.now();
+    const clickedAt = Date.now();
     const tick = () => {
       try {
-        const now = isLiked(button);
-        if (now === true) { sendCurrent(id); return; }
+        if (lastApiAt >= clickedAt) return; // API 傍受で確定済み
+        const fresh = (button.isConnected ? button : null) || likeButtonNow() || button;
+        const now = isLiked(fresh);
+        if (now === true && before !== true) { sendCurrent(id); return; }
         if (now === false && before === true) {
           send('nico-unliked', { id, url: `https://www.nicovideo.jp/watch/${id}` });
           return;

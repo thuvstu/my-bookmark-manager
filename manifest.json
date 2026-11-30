@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Bookmark Suite",
-  "version": "5.0.0",
-  "description": "ブックマーク統合スイート: フルエディタ / マージ・最適化、バックアップ掃除、YouTube・X・ニコニコ動画のいいねコレクター、サイト訪問記録、URL浄化",
+  "version": "6.1.0",
+  "description": "ブックマーク・履歴・クリップ・魚拓をまとめて保存/検索/整理する Chrome 標準機能の置き換えスイート",
   "minimum_chrome_version": "120",
   "icons": {
     "16": "icons/icon16.png",
@@ -36,16 +36,28 @@
     "storage",
     "notifications",
     "alarms",
-    "sidePanel"
+    "sidePanel",
+    "nativeMessaging",
+    "scripting",
+    "contextMenus",
+    "unlimitedStorage",
+    "favicon",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
-    "http://127.0.0.1:8080/*",
-    "http://localhost:8080/*",
-    "http://127.0.0.1:11434/*",
-    "http://localhost:11434/*",
-    "https://nvapi.nicovideo.jp/*"
+    "<all_urls>"
   ],
   "content_scripts": [
+    {
+      "matches": [
+        "*://*/*"
+      ],
+      "js": [
+        "quicksave.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    },
     {
       "matches": [
         "*://*/*"
@@ -66,6 +78,18 @@
       ],
       "run_at": "document_idle",
       "all_frames": false
+    },
+    {
+      "matches": [
+        "*://www.youtube.com/*",
+        "*://music.youtube.com/*"
+      ],
+      "js": [
+        "yt-main.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false,
+      "world": "MAIN"
     },
     {
       "matches": [
@@ -130,6 +154,21 @@
         "default": "Alt+Shift+E"
       },
       "description": "Bookmark Suite エディタを開く"
+    },
+    "open-hub": {
+      "suggested_key": {
+        "default": "Alt+Shift+K"
+      },
+      "description": "ハブ（検索・アシスタント）を横に開く"
+    },
+    "quick-save": {
+      "description": "このページをブックマークに保存（保存パネル）"
     }
+  },
+  "side_panel": {
+    "default_path": "hub.html"
+  },
+  "omnibox": {
+    "keyword": "b"
   }
 }

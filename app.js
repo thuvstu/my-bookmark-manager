@@ -1096,12 +1096,14 @@
         $('#ed-sb-msg').textContent = message;
         updateAiBadge();
     }
+    const ai = BmtAi.create({ getDomain, cleanUrl, normalizeTags, onConfigChange: () => updateAiBadge() });
+    const getAiConfig = () => ai.getConfig();
+    const getUserTagRules = () => ai.getRules();
+    const embed = BmtEmbed.create({ getDomain, normalizeTags });
     function updateAiBadge() {
-        const badge = $('#sb-ai-status');
+        const badge = $("#sb-ai-status");
         if (!badge) return;
-        const cfg = getAiConfig();
-        const pNames = { 'smart': '内蔵スマート', 'chrome-ai': 'Chrome AI', 'ollama': 'Ollama', 'openai-compatible': 'LLM (OpenAI互換)' };
-        badge.textContent = '🤖 AI: ' + (pNames[cfg.provider] || '内蔵スマート');
+        badge.textContent = "🤖 AI: " + (ai.PROVIDERS[ai.getConfig().provider]?.label || ai.PROVIDERS.smart.label);
     }
     document.getElementById('sb-ai-status')?.addEventListener('click', () => {
         showAiAssistantDialog('settings');
@@ -2532,7 +2534,7 @@
         // 学習辞書を全消去（AI誤学習のフルリセット・これはUndo対象外なので確認を出す）
         overlay.querySelector('#btn-clear-user-rules')?.addEventListener('click', async () => {
             if (!await uiConfirm('AI学習辞書（採用済みタグの記憶）を全消去しますか？\nブックマークに付いたタグは消しませんが、今後のAI候補にあなたの履歴が反映されなくなります。', { title: '学習辞書全消去', danger: true })) return;
-            try { localStorage.removeItem('bmt_user_tag_rules'); } catch {}
+            ai.clearRules();
             toast('AI学習辞書を全消去しました', 'ok');
             overlay.remove();
             manageEditorTags();
@@ -2542,11 +2544,7 @@
         overlay.addEventListener('click', e => {
             const btn = e.target.closest('[data-rule-idx]');
             if (!btn) return;
-            const rulesNow = getUserTagRules();
-            const idx = Number(btn.dataset.ruleIdx);
-            if (!rulesNow[idx]) return;
-            rulesNow.splice(idx, 1);
-            try { localStorage.setItem('bmt_user_tag_rules', JSON.stringify(rulesNow.slice(-300))); } catch {}
+            if (!ai.removeRule(Number(btn.dataset.ruleIdx))) return;
             toast('学習辞書から削除しました（この候補は今後出ません）', 'ok');
             overlay.remove();
             manageEditorTags();
@@ -2600,821 +2598,667 @@
         buildSuiteDialog({title:'📊 ブックマーク分析',bodyHtml:html,okLabel:'閉じる',cancelLabel:'閉じる'}).then(()=>{});
     }
     // ═══════════════════════════════════════════════════════════════
-    // AI Bookmark Assistant (Linkwarden / Karakeep を超える統合AI機能)
+    // AI Bookmark Assistant — UI 層（ロジックは ai-tagger.js の `ai`）
     // ═══════════════════════════════════════════════════════════════
 
-    const DEFAULT_AI_CONFIG = {
-        provider: 'smart', // 'smart' (内蔵インテリジェント), 'chrome-ai' (Gemini Nano), 'ollama', 'openai-compatible'
-        endpoint: 'http://127.0.0.1:11434',
-        model: 'llama3.2',
-        apiKey: '',
-        autoFetchMeta: true
-    };
+    const AI_PROVIDER_ORDER = ['smart', 'chrome-ai', 'ollama', 'openai-compatible'];
 
-    function getAiConfig() {
-        try {
-            const raw = localStorage.getItem('bmt_ai_config');
-            return raw ? { ...DEFAULT_AI_CONFIG, ...JSON.parse(raw) } : { ...DEFAULT_AI_CONFIG };
-        } catch {
-            return { ...DEFAULT_AI_CONFIG };
-        }
-    }
-
-    function setAiConfig(cfg) {
-        localStorage.setItem('bmt_ai_config', JSON.stringify(cfg || DEFAULT_AI_CONFIG));
-        updateAiBadge();
-    }
-
-    // AI接続テスト
-    async function testAiConnection(cfg = getAiConfig()) {
-        const { provider, endpoint, model, apiKey } = cfg;
-        if (provider === 'smart') {
-            return { ok: true, message: '内蔵スマート分類器（ゼロ通信・即時実行）: 準備完了' };
-        }
-        if (provider === 'chrome-ai') {
-            if (typeof window !== 'undefined' && (window.ai?.languageModel || window.model?.createTextSession)) {
-                return { ok: true, message: 'Chrome 組み込みAI (Gemini Nano): 利用可能' };
-            }
-            return { ok: false, message: 'このChrome環境では window.ai が有効化されていません' };
-        }
-        // Ollama / OpenAI互換
-        try {
-            const ep = (endpoint || 'http://127.0.0.1:11434').replace(/\/$/, '');
-            const headers = { 'Content-Type': 'application/json' };
-            if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-            const res = await fetch(`${ep}/v1/models`, { headers, signal: AbortSignal.timeout(3000) });
-            if (res.ok) {
-                const json = await res.json().catch(() => null);
-                const models = (json?.data || []).map(m => m.id).slice(0, 5).join(', ');
-                return { ok: true, message: `接続成功 (${models || 'モデル取得OK'})` };
-            }
-            return { ok: false, message: `サーバー応答エラー (HTTP ${res.status})` };
-        } catch (e) {
-            return { ok: false, message: `接続失敗: ${e.message} (エンドポイントを確認)` };
-        }
-    }
-
-    // 日本語・英語トークン化（形態素解析 + ストップワード除外）
-    function tokenizeText(text) {
-        const tokens = [];
-        try {
-            if (typeof Intl !== 'undefined' && Intl.Segmenter) {
-                const seg = new Intl.Segmenter('ja', { granularity: 'word' });
-                for (const part of seg.segment(String(text || ''))) {
-                    if (!part.isWordLike) continue;
-                    const w = part.segment.trim();
-                    if (w.length >= 2 && !/^\d+$/.test(w)) tokens.push(w);
-                }
-                return tokens;
-            }
-        } catch {}
-        return String(text || '').toLowerCase().split(/[^\p{L}\p{N}_-]+/gu).filter(t => t.length >= 2 && !/^\d+$/.test(t));
-    }
-
-    function getUserTagRules() {
-        try {
-            const raw = localStorage.getItem('bmt_user_tag_rules');
-            const j = JSON.parse(raw || '[]');
-            return Array.isArray(j) ? j : [];
-        } catch {
-            return [];
-        }
-    }
-
-    // 内蔵インテリジェント多層分類器（サーバー不要・Linkwarden / Karakeep クオリティ）
-    function suggestBookmarkTags(node, metadata = {}) {
-        const url = String(node.url || '');
-        const host = (getDomain(url) || '').toLowerCase();
-        const text = `${node.title || ''} ${url} ${metadata.title || ''} ${metadata.description || ''} ${metadata.keywords || ''}`.toLowerCase();
-        const score = new Map();
-        const reasons = new Map();
-
-        const add = (tag, s, why) => {
-            if (!tag || tag.length < 1 || tag.length > 30) return;
-            score.set(tag, (score.get(tag) || 0) + s);
-            if (!reasons.has(tag)) reasons.set(tag, []);
-            if (why) reasons.get(tag).push(why);
-        };
-
-        // 1. カテゴリ分類（多面的なジャンルオントロジー）
-        const CATEGORY_RULES = [
-            ['開発・技術', /github|gitlab|bitbucket|stackoverflow|developer|programming|javascript|typescript|python|rust|golang|docker|kubernetes|aws|api|backend|frontend|devops|プログラミング|開発|エンジニア/i],
-            ['AI・機械学習', /artificial intelligence|machine learning|deep learning|llm|chatgpt|openai|anthropic|claude|gemini|huggingface|pytorch|tensorflow|langchain|ollama|生成ai|機械学習|人工知能|プロンプト/i],
-            ['デザイン・UI/UX', /design|figma|dribbble|behance|ui\/ux|css|svg|typography|palette|color|icon|illustration|デザイン|配色|フォント|イラスト/i],
-            ['学習・ドキュメント', /tutorial|learn|documentation|docs|manual|cheatsheet|guide|handbook|course|book|学習|解説|入門|仕様書|ドキュメント|逆引き/i],
-            ['ツール・サービス', /online tool|converter|generator|calculator|formatter|utility|dashboard|extension|platform|ツール|変換|ジェネレーター|便利/i],
-            ['ビジネス・仕事', /notion|slack|trello|jira|asana|zoom|teams|management|career|resume|startup|saas|業務|仕事|プロジェクト|マネジメント/i],
-            ['ニュース・情報', /news|techcrunch|wired|gigazine|reuters|media|trend|press|新聞|ニュース|速報|報道/i],
-            ['エンタメ・メディア', /youtube|youtu\.be|niconico|twitch|netflix|spotify|music|game|steam|video|stream|動画|音楽|ゲーム|配信/i],
-            ['金融・投資', /finance|stock|crypto|bitcoin|ethereum|market|trading|invest|tax|bank|株価|仮想通貨|暗号資産|投資|税金|資産/i],
-            ['ショッピング・生活', /amazon|rakuten|shopping|store|ec|recipe|cook|travel|hotel|flight|通販|商品|価格|レシピ|料理|旅行|ホテル/i],
-            ['セキュリティ', /security|privacy|vulnerability|cve|auth|oauth|exploit|firewall|セキュリティ|脆弱性|プライバシー|認証/i]
-        ];
-
-        for (const [cat, re] of CATEGORY_RULES) {
-            if (re.test(text)) add(cat, 4, 'カテゴリ分析');
-        }
-
-        // 2. コンテンツ種別（Type）の自動推定
-        if (/github\.com\/[^/]+\/[^/]+/.test(url)) add('Repository', 5, 'GitHub リポジトリ');
-        if (/docs\.|documentation|\/docs\/|\/manual\//i.test(url) || /documentation|ドキュメント|リファレンス/i.test(text)) add('Docs', 4, '公式ドキュメント');
-        if (/youtube\.com\/watch|youtu\.be|vimeo\.com/i.test(url)) add('Video', 5, '動画');
-        if (/zenn\.dev|qiita\.com|note\.com|medium\.com|blog\./i.test(url) || /\/blog\/|\/article\//i.test(url)) add('Article', 3, '解説・記事');
-        if (/tool|generator|converter|app\.|editor/i.test(url) || /オンラインツール|Webツール/i.test(text)) add('Tool', 3, 'Webツール');
-
-        // 3. テクノロジー・トピック特定（開発系トピック）
-        const TECH_TOPICS = [
-            'React', 'Next.js', 'Vue', 'Nuxt', 'Svelte', 'TypeScript', 'JavaScript', 'Python',
-            'Rust', 'Go', 'Docker', 'Kubernetes', 'AWS', 'GCP', 'Node.js', 'Tailwind',
-            'PostgreSQL', 'MySQL', 'MongoDB', 'Redis', 'Linux', 'Git', 'CSS', 'HTML'
-        ];
-        for (const tech of TECH_TOPICS) {
-            const re = new RegExp(`\\b${escapeRegExp(tech.toLowerCase())}\\b`, 'i');
-            if (re.test(text)) add(tech, 3, '技術トピック');
-        }
-
-        // 4. ドメイン固有のナレッジベース
-        const DOMAIN_MAP = {
-            'github.com': 'GitHub',
-            'zenn.dev': 'Zenn',
-            'qiita.com': 'Qiita',
-            'youtube.com': 'YouTube',
-            'note.com': 'note',
-            'figma.com': 'Figma',
-            'notion.so': 'Notion',
-            'wikipedia.org': 'Wikipedia',
-            'amazon.co.jp': 'Amazon',
-            'amazon.com': 'Amazon'
-        };
-        if (DOMAIN_MAP[host]) add(DOMAIN_MAP[host], 3, 'サービス');
-
-        // 5. ユーザー学習辞書（過去にユーザーが採用・追加したルールを最優先反映）
-        for (const rule of getUserTagRules()) {
-            if (!rule?.pattern || !rule?.tag) continue;
-            if (host.includes(rule.pattern.toLowerCase()) || text.includes(rule.pattern.toLowerCase())) {
-                add(rule.tag, 6, `学習辞書: ${rule.pattern}`);
-            }
-        }
-
-        // 6. 形態素解析 + TF-IDF 重要キーワード抽出
-        const STOP_WORDS = new Set([
-            'の','を','は','に','が','と','で','から','まで','この','その','あの','する','れる','いる','ある',
-            'ない','です','ます','でした','こと','もの','ため','よう','など','http','https','www','com','html',
-            'htm','php','aspx','index','page','site','web','official','公式','ホーム','ページ','サイト','一覧','案内'
-        ]);
-        const freq = new Map();
-        for (const token of tokenizeText(node.title || text)) {
-            const k = token.toLowerCase();
-            if (STOP_WORDS.has(k) || k.length < 2) continue;
-            freq.set(token, (freq.get(token) || 0) + 1);
-        }
-        for (const [token, n] of [...freq.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4)) {
-            if (n >= 1 && token.length >= 2) add(token, 2, `キーワード: ${token}`);
-        }
-
-        // 7. HTML meta keywords の採用
-        String(metadata.keywords || '')
-            .split(/[,、;|]/)
-            .slice(0, 4)
-            .map(t => t.trim())
-            .filter(t => t.length >= 2 && t.length <= 20 && !STOP_WORDS.has(t.toLowerCase()))
-            .forEach(t => add(t, 2, 'meta keywords'));
-
-        return [...score.entries()]
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 6)
-            .map(([tag, s]) => ({ tag, score: s, reasons: reasons.get(tag) || [] }));
-    }
-
-    // ═══════════════════════════════════════════════════════════════
-    // Embedding / LLM 入力テキスト正規化（ノイズ除去・高精度化）
-    // ═══════════════════════════════════════════════════════════════
-
-    /**
-     * URLのトラッキングパラメータ・セッションID・ハッシュ・冗長なサイト名サフィックスを
-     * 徹底除去し、Embeddingモデル・LLMが最も正確に推論できるクリーン構造化テキストを生成。
-     */
-    function cleanBookmarkForEmbedding(node, metadata = {}) {
-        if (!node) return '';
-        let domain = '', meaningfulPath = '';
-        try {
-            const rawUrl = node.url || '';
-            const cleaned = typeof cleanUrl === 'function' ? cleanUrl(rawUrl) : rawUrl;
-            const u = new URL(cleaned);
-            domain = u.hostname.replace(/^www\./, '');
-            const segments = u.pathname.split('/').filter(Boolean).map(s => {
-                try { return decodeURIComponent(s); } catch { return s; }
-            }).filter(s => {
-                if (/^[a-f0-9]{16,}$/i.test(s)) return false;
-                if (/^\d{5,}$/.test(s)) return false;
-                if (/\.(html?|php|aspx?|jsp)$/i.test(s)) return false;
-                return true;
+    function showTagReview(changes) {
+        if (!changes?.length) { toast('適用可能なタグ候補がありません'); return; }
+        const ov = document.createElement('div');
+        ov.className = 'modal-ov show';
+        ov.dataset.suite = '1';
+        const rows = changes.map(([node, tags, i]) => `
+            <div style="padding:10px 0;border-bottom:1px solid var(--border,#ddd)">
+                <div style="font-weight:bold;font-size:12px;margin-bottom:4px">${escapeHtml(node.title || node.url)}</div>
+                <div style="font-size:11px;color:var(--text-sub,#777);margin-bottom:6px">${escapeHtml(node.url)}</div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px">${tags.map((f, j) => `
+                    <label style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;background:var(--accent-bg,#ebf8ff);border:1px solid var(--border,#bde0fe);border-radius:12px;font-size:11px;cursor:pointer" title="${escapeHtml((f.reasons || []).join(' / '))}">
+                        <input type="checkbox" checked data-prop="${i}" data-idx="${j}"><span>${escapeHtml(f.tag)}</span>
+                    </label>`).join('')}
+                </div>
+            </div>`).join('');
+        ov.innerHTML = `
+            <div class="modal-box dlg-box" role="dialog" aria-modal="true" style="max-width:580px;width:95%">
+                <h3 style="margin:0 0 6px">🏷️ タグ候補の確認 (${changes.length} 件)</h3>
+                <p style="font-size:12px;color:var(--text-sub,#666);margin:0 0 10px">不要なタグのチェックを外してから適用できます。適用したタグは学習辞書に記録されます（Ctrl+Zで取り消し可能）。</p>
+                <div style="max-height:55vh;overflow-y:auto;border:1px solid var(--border,#eee);border-radius:6px;padding:0 10px">${rows}</div>
+                <div class="m-acts">
+                    <button type="button" class="m-cancel">キャンセル（適用しない）</button>
+                    <button type="button" class="m-save" id="ai-review-apply">チェックしたタグを適用</button>
+                </div>
+            </div>`;
+        document.body.appendChild(ov);
+        const closeReview = () => ov.remove();
+        ov.querySelector('.m-cancel').onclick = closeReview;
+        ov.addEventListener('keydown', e => { if (e.key === 'Escape') closeReview(); });
+        ov.addEventListener('mousedown', e => { if (e.target === ov) closeReview(); });
+        ov.querySelector('#ai-review-apply').onclick = () => {
+            const adds = new Map();
+            ov.querySelectorAll('input[data-prop]:checked').forEach(box => {
+                const [node, tags] = changes[Number(box.dataset.prop)];
+                if (!adds.has(node)) adds.set(node, []);
+                adds.get(node).push(tags[Number(box.dataset.idx)].tag);
             });
-            meaningfulPath = segments.slice(0, 3).join(' / ');
-        } catch { domain = getDomain(node.url || '') || ''; }
-
-        let title = String(node.title || '').trim()
-            .replace(/\s*[-|_–—]\s*(YouTube|Qiita|Zenn|GitHub|Note|Yahoo!.*|Amazon.*|Wikipedia|Twitter|X|はてな.*|Google.*)$/i, '')
-            .replace(/^[【\[\(][^】\]\)]+[】\]\)]\s*/, '').trim();
-
-        let desc = String(metadata.description || node.description || '').trim();
-        if (desc.length > 200) desc = desc.slice(0, 200).replace(/[,.\s]+$/, '') + '...';
-
-        const tags = normalizeTags(node.tags || []).slice(0, 5).join(', ');
-        const parts = [];
-        if (title) parts.push(`Title: ${title}`);
-        if (domain) parts.push(`Domain: ${domain}${meaningfulPath ? ` (${meaningfulPath})` : ''}`);
-        if (desc) parts.push(`Description: ${desc}`);
-        if (tags) parts.push(`Tags: ${tags}`);
-        return parts.join('\n');
+            ai.learnFrom(adds);
+            if (adds.size) editorMutate(() => { for (const [node, tags] of adds) node.tags = normalizeTags([...normalizeTags(node.tags), ...tags]); return true; });
+            closeReview();
+            toast(`${adds.size} 件のブックマークにタグを適用しました（Ctrl+Zで取り消せます）`, 'ok');
+        };
     }
 
-    // LLM（Chrome AI / Ollama / OpenAI互換）呼び出し（ノイズ除去＋フェイルセーフ設計）
-    async function callLlmTags(node, metadata = {}, cfg = getAiConfig()) {
-        const { provider, endpoint, model, apiKey } = cfg;
-        const cleanCtx = cleanBookmarkForEmbedding(node, metadata);
-
-        if (provider === 'chrome-ai') {
-            if (typeof window !== 'undefined' && window.ai?.languageModel) {
-                const session = await window.ai.languageModel.create({
-                    systemPrompt: 'You are a bookmark tagging assistant. Output only a JSON array of 3 to 5 concise tags (in Japanese or English) suitable for categorization. Example: ["開発", "TypeScript", "Tool"]'
-                });
-                const resp = await session.prompt(`以下のブックマークに最も適した分類タグを3〜5個、JSON配列で返してください:\n\n${cleanCtx}`);
-                session.destroy();
-                const m = resp.match(/\[[\s\S]*?\]/);
-                if (m) {
-                    const parsed = JSON.parse(m[0]);
-                    if (Array.isArray(parsed)) return parsed.map(t => String(t).trim()).filter(Boolean).slice(0, 5);
-                }
-            }
-            throw new Error('Chrome AI session not available');
-        }
-
-        const ep = (endpoint || 'http://127.0.0.1:11434').replace(/\/$/, '');
-        const prompt = `以下のブックマークに最も適した分類タグを3〜5個、JSON配列で返してください。余計な説明文は一切含めず、["タグ1","タグ2"] の形式のみで出力してください。\n\n${cleanCtx}`;
-        const headers = { 'Content-Type': 'application/json' };
-        if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-
-        const res = await fetch(`${ep}/v1/chat/completions`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-                model: model || 'llama3.2',
-                messages: [
-                    { role: 'system', content: 'You are an intelligent bookmark categorization assistant. Always output a valid JSON array of strings.' },
-                    { role: 'user', content: prompt }
-                ],
-                max_tokens: 128,
-                temperature: 0.2
-            }),
-            signal: AbortSignal.timeout(6000)
-        });
-
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json().catch(() => null);
-        const text = json?.choices?.[0]?.message?.content || json?.choices?.[0]?.text || '';
-        const m = text.match(/\[[\s\S]*?\]/);
-        if (m) {
-            const arr = JSON.parse(m[0]);
-            if (Array.isArray(arr)) return arr.map(t => String(t).trim()).filter(t => t.length >= 1 && t.length <= 24).slice(0, 5);
-        }
-        throw new Error('Invalid LLM response');
+    /** 分析結果の共通後処理（LLM失敗の通知 → 結果なし通知 or レビュー表示） */
+    function finishTagAnalysis({ results, stats, aborted }) {
+        if (aborted) return;
+        if (stats.fallbacks) toast(`⚠️ LLM呼び出しが ${stats.fallbacks} 件失敗したため内蔵分類で代替しました（${stats.firstError}）`, 'err');
+        if (!results.length) { toast(`新しいタグ候補はありませんでした（${stats.total} 件を分析）`); return; }
+        showTagReview(results);
     }
 
-    // ═══════════════════════════════════════════════════════════════
-    // バックグラウンド・バッチ処理キュー（大量処理をUIブロックなしで実行）
-    // ═══════════════════════════════════════════════════════════════
-
-    const BackgroundBatchQueue = {
-        state: 'idle',
-        items: [], currentIndex: 0, concurrency: 3, results: [], config: null,
-        doFetch: false, minimized: false, initialized: false,
-
+    // 画面右下ドックでのバックグラウンド実行（実処理は ai.analyzeMany に委譲）
+    const TagDock = {
+        controller: null, paused: false, minimized: false, results: null, initialized: false,
+        el: id => document.getElementById(id),
         init() {
             if (this.initialized) return;
             this.initialized = true;
-            const dock = document.getElementById('bg-batch-dock');
-            if (!dock) return;
-            document.getElementById('bg-dock-min-btn')?.addEventListener('click', () => {
+            this.el('bg-dock-min-btn')?.addEventListener('click', () => {
                 this.minimized = !this.minimized;
-                dock.classList.toggle('minimized', this.minimized);
-                document.getElementById('bg-dock-min-btn').textContent = this.minimized ? '🔼' : '🔽';
+                this.el('bg-batch-dock')?.classList.toggle('minimized', this.minimized);
+                this.el('bg-dock-min-btn').textContent = this.minimized ? '🔼' : '🔽';
             });
-            document.getElementById('bg-dock-pause-btn')?.addEventListener('click', () => {
-                if (this.state === 'running') this.pause();
-                else if (this.state === 'paused') this.resume();
+            this.el('bg-dock-pause-btn')?.addEventListener('click', () => {
+                if (!this.controller) return;
+                this.paused = !this.paused;
+                this.el('bg-dock-pause-btn').textContent = this.paused ? '▶️' : '⏸️';
+                toast(this.paused ? '一時停止しました' : '再開しました');
             });
-            document.getElementById('bg-dock-cancel-btn')?.addEventListener('click', () => this.cancel());
-            document.getElementById('bg-dock-review-btn')?.addEventListener('click', () => {
-                this.hideDock();
-                if (this.results.length) this._showReview(this.results);
+            this.el('bg-dock-cancel-btn')?.addEventListener('click', () => this.cancel());
+            this.el('bg-dock-review-btn')?.addEventListener('click', () => {
+                this.hide();
+                if (this.results) finishTagAnalysis(this.results);
             });
         },
-
-        showDock(title, total) {
+        hide() { const d = this.el('bg-batch-dock'); if (d) d.style.display = 'none'; },
+        show(total) {
             this.init();
-            const dock = document.getElementById('bg-batch-dock');
-            if (!dock) return;
-            dock.style.display = 'block';
-            dock.classList.remove('minimized');
-            const comp = document.getElementById('bg-dock-complete');
-            if (comp) comp.style.display = 'none';
-            const body = document.getElementById('bg-dock-body');
-            if (body) body.style.display = 'flex';
-            const t = document.getElementById('bg-dock-title');
-            if (t) t.textContent = title;
-            const b = document.getElementById('bg-dock-badge');
-            if (b) b.textContent = `0/${total}`;
-            const f = document.getElementById('bg-dock-prog-fill');
-            if (f) f.style.width = '0%';
-            const p = document.getElementById('bg-dock-pause-btn');
-            if (p) p.textContent = '⏸️';
+            const d = this.el('bg-batch-dock');
+            if (!d) return;
+            d.style.display = 'block';
+            d.classList.remove('minimized');
+            this.minimized = false;
+            this.el('bg-dock-complete').style.display = 'none';
+            this.el('bg-dock-body').style.display = 'flex';
+            this.el('bg-dock-title').textContent = '⚡ AIタグ一括分析中';
+            this.el('bg-dock-badge').textContent = `0/${total}`;
+            this.el('bg-dock-prog-fill').style.width = '0%';
+            this.el('bg-dock-pause-btn').textContent = '⏸️';
         },
-
-        hideDock() {
-            const dock = document.getElementById('bg-batch-dock');
-            if (dock) dock.style.display = 'none';
+        progress(stats, node) {
+            const pct = Math.round((stats.done / stats.total) * 100);
+            this.el('bg-dock-badge').textContent = `${stats.done}/${stats.total}`;
+            this.el('bg-dock-prog-fill').style.width = `${pct}%`;
+            this.el('bg-dock-item-name').textContent = node?.title || '処理中...';
+            this.el('bg-dock-status').textContent = `${pct}% 完了`;
         },
-
-        async startTagAnalysis(nodes, options = {}) {
-            if (!nodes?.length) return;
-            this.init();
-            this.state = 'running';
-            this.items = [...nodes];
-            this.currentIndex = 0;
-            this.results = [];
-            this.config = options.cfg || getAiConfig();
-            this.doFetch = !!options.doFetch;
-            const total = this.items.length;
-            this.showDock('⚡ AIタグ一括分析中', total);
-            toast(`⚡ ${total} 件をバックグラウンドで分析開始（作業を続けられます）`, 'ok');
-
-            while (this.currentIndex < total && this.state !== 'cancelled') {
-                if (this.state === 'paused') { await new Promise(r => setTimeout(r, 200)); continue; }
-                const batch = [];
-                for (let c = 0; c < this.concurrency && this.currentIndex < total; c++) {
-                    batch.push({ node: this.items[this.currentIndex], index: this.currentIndex });
-                    this.currentIndex++;
-                }
-                const pct = Math.round((this.currentIndex / total) * 100);
-                const b = document.getElementById('bg-dock-badge');
-                if (b) b.textContent = `${this.currentIndex}/${total}`;
-                const f = document.getElementById('bg-dock-prog-fill');
-                if (f) f.style.width = `${pct}%`;
-                const it = document.getElementById('bg-dock-item-name');
-                if (it) it.textContent = batch[0]?.node?.title || '処理中...';
-                const st = document.getElementById('bg-dock-status');
-                if (st) st.textContent = `${pct}% 完了`;
-
-                await Promise.all(batch.map(async item => {
-                    if (this.state === 'cancelled') return;
-                    try {
-                        let meta = {};
-                        if (this.doFetch && typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-                            try { const res = await chrome.runtime.sendMessage({ type: 'bookmark-metadata', url: item.node.url }); if (res?.ok) meta = res.metadata || {}; } catch {}
-                        }
-                        let found = [];
-                        if (this.config.provider !== 'smart') {
-                            try { const t = await callLlmTags(item.node, meta, this.config); if (t.length) found = t.map(t => ({ tag: t, score: 10, reasons: ['LLM'] })); } catch { found = suggestBookmarkTags(item.node, meta); }
-                        } else { found = suggestBookmarkTags(item.node, meta); }
-                        const have = new Set(normalizeTags(item.node.tags).map(t => t.toLowerCase()));
-                        const cands = found.filter(f => !have.has(f.tag.toLowerCase()));
-                        if (cands.length) this.results.push([item.node, cands, this.results.length]);
-                    } catch (e) { console.warn('Batch item error:', e); }
-                }));
-                await new Promise(r => setTimeout(r, 20));
-            }
-
-            if (this.state === 'cancelled') { this.hideDock(); return; }
-            this.state = 'completed';
-            const body = document.getElementById('bg-dock-body');
-            if (body) body.style.display = 'none';
-            const comp = document.getElementById('bg-dock-complete');
-            if (comp) comp.style.display = 'flex';
-            const msg = document.getElementById('bg-dock-complete-msg');
-            if (msg) msg.textContent = `🎉 分析完了！ ${total}件中 ${this.results.length}件にタグ候補`;
-            const badge = document.getElementById('bg-dock-badge');
-            if (badge) badge.textContent = '完了';
-            toast(`🎉 バックグラウンド完了: ${this.results.length}件の候補あり（右下で確認）`, 'ok');
+        cancel() {
+            if (!this.controller) return;
+            this.controller.abort();
+            this.controller = null;
+            this.hide();
+            toast('バックグラウンド処理を中止しました');
         },
-
-        _showReview(changes) {
-            if (!changes?.length) { toast('適用可能なタグ候補がありません'); return; }
-            const reviewOverlay = document.createElement('div');
-            reviewOverlay.className = 'modal-ov show';
-            reviewOverlay.dataset.suite = '1';
-            const rows = changes.map(([node, tags, i]) => `<div style="padding:10px 0;border-bottom:1px solid var(--border,#ddd)"><div style="font-weight:bold;font-size:12px;margin-bottom:4px">${escapeHtml(node.title || node.url)}</div><div style="font-size:11px;color:var(--text-sub,#777);margin-bottom:6px">${escapeHtml(node.url)}</div><div style="display:flex;flex-wrap:wrap;gap:6px">${tags.map((f, j) => `<label style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;background:var(--accent-bg,#ebf8ff);border:1px solid var(--border,#bde0fe);border-radius:12px;font-size:11px;cursor:pointer" title="${escapeHtml((f.reasons || []).join(' / '))}"><input type="checkbox" checked data-prop="${i}" data-idx="${j}"><span>${escapeHtml(f.tag)}</span></label>`).join('')}</div></div>`).join('');
-            reviewOverlay.innerHTML = `<div class="modal-box dlg-box" role="dialog" aria-modal="true" style="max-width:580px;width:95%"><h3 style="margin:0 0 6px">🏷️ タグ候補の確認 (${changes.length} 件)</h3><p style="font-size:12px;color:var(--text-sub,#666);margin:0 0 10px">不要なタグのチェックを外してから適用できます（Ctrl+Zで取り消し可能）。</p><div style="max-height:55vh;overflow-y:auto;border:1px solid var(--border,#eee);border-radius:6px;padding:0 10px">${rows}</div><div class="m-acts"><button type="button" class="m-cancel">キャンセル</button><button type="button" class="m-save" id="ai-review-apply">チェックしたタグを適用</button></div></div>`;
-            document.body.appendChild(reviewOverlay);
-            const closeR = () => reviewOverlay.remove();
-            reviewOverlay.querySelector('.m-cancel').onclick = closeR;
-            reviewOverlay.addEventListener('keydown', e => { if (e.key === 'Escape') closeR(); });
-            reviewOverlay.addEventListener('mousedown', e => { if (e.target === reviewOverlay) closeR(); });
-            reviewOverlay.querySelector('#ai-review-apply').onclick = () => {
-                const adds = new Map();
-                reviewOverlay.querySelectorAll('input[data-prop]:checked').forEach(box => {
-                    const [node, tags] = changes[Number(box.dataset.prop)];
-                    if (!adds.has(node)) adds.set(node, []);
-                    adds.get(node).push(tags[Number(box.dataset.idx)].tag);
-                });
-                try { const rules = getUserTagRules(); let ch = false; for (const [node, tags] of adds) { const host = (getDomain(node.url) || '').toLowerCase(); for (const t of tags) { if (host && !rules.some(r => r.pattern === host && r.tag === t)) { rules.push({ pattern: host, tag: t }); ch = true; } } } if (ch) localStorage.setItem('bmt_user_tag_rules', JSON.stringify(rules.slice(-300))); } catch {}
-                if (adds.size) editorMutate(() => { for (const [node, tags] of adds) node.tags = [...normalizeTags(node.tags), ...tags]; return true; });
-                closeR();
-                toast(`${adds.size} 件にタグを適用しました（Ctrl+Zで取り消せます）`, 'ok');
-            };
-        },
-
-        pause() { if (this.state === 'running') { this.state = 'paused'; const p = document.getElementById('bg-dock-pause-btn'); if (p) p.textContent = '▶️'; toast('一時停止しました'); } },
-        resume() { if (this.state === 'paused') { this.state = 'running'; const p = document.getElementById('bg-dock-pause-btn'); if (p) p.textContent = '⏸️'; toast('再開しました'); } },
-        cancel() { this.state = 'cancelled'; this.hideDock(); toast('バックグラウンド処理を中止しました'); }
+        async start(nodes, { doFetch, cfg }) {
+            if (!nodes?.length || this.controller) { if (this.controller) toast('別の分析が実行中です', 'err'); return; }
+            this.show(nodes.length);
+            toast(`⚡ ${nodes.length} 件をバックグラウンドで分析開始（作業を続けられます）`, 'ok');
+            const controller = this.controller = new AbortController();
+            this.paused = false;
+            const out = await ai.analyzeMany(nodes, {
+                cfg, doFetch, concurrency: 3, signal: controller.signal,
+                onProgress: (s, n) => this.progress(s, n),
+                waitIfPaused: async () => { while (this.paused && !controller.signal.aborted) await new Promise(r => setTimeout(r, 200)); }
+            });
+            if (this.controller !== controller) return; // キャンセル済み
+            this.controller = null;
+            this.results = out;
+            this.el('bg-dock-body').style.display = 'none';
+            this.el('bg-dock-complete').style.display = 'flex';
+            this.el('bg-dock-complete-msg').textContent = `🎉 分析完了！ ${out.stats.total}件中 ${out.results.length}件にタグ候補`;
+            this.el('bg-dock-badge').textContent = '完了';
+            toast(`🎉 バックグラウンド完了: ${out.results.length}件の候補あり（右下で確認）`, 'ok');
+        }
     };
 
-    // 統合 AI アシスタント（【選択必須】・プレビュー確認・Undo対応・勝手な全件書き込み完全廃止）
+    // フォルダ整理（選択項目のみ・Undo対応）
+    function organizeSelectedIntoFolders(selectedNodes) {
+        let moved = 0;
+        editorMutate(() => {
+            for (const node of selectedNodes) {
+                const tags = node.tags || [];
+                const cat = tags.find(t => ai.CATEGORY_NAMES.includes(t)) || tags[0] || 'その他';
+                let target = editorTree.find(n => n.type === 'folder' && n.title === cat);
+                if (!target) {
+                    target = { id: generateEditorId(), type: 'folder', title: cat, tags: [], rating: 0, addDate: Math.floor(Date.now() / 1000), children: [] };
+                    editorTree.push(target);
+                }
+                const parentArr = editorParentArrayById.get(node.id);
+                const idx = parentArr && parentArr !== target.children ? parentArr.indexOf(node) : -1;
+                if (idx !== -1) { parentArr.splice(idx, 1); target.children.push(node); moved++; }
+            }
+            return moved > 0;
+        });
+        toast(`選択中の ${moved} 件をカテゴリ別フォルダへ整理しました（Ctrl+Zで元に戻せます）`, 'ok');
+    }
+
+    // 統合 AI アシスタント（選択項目のみ・プレビュー確認・Undo対応）
     async function showAiAssistantDialog(initialTab = 'tag') {
-        const selCount = editorSelection.size;
         const cfg = getAiConfig();
+        const P = ai.PROVIDERS;
 
-        // ⚙️ 設定タブ以外で未選択の場合は厳格に警告してブロック！
-        if (initialTab !== 'settings' && selCount === 0) {
-            toast('⚠️ 先にタグを付けたいブックマークを選択してください（選択項目のみが安全に対象となります）', 'err');
-            return;
-        }
-
-        const selectedNodes = [...editorSelection].map(id => editorFind(id)).filter(n => n && n.type === 'link');
+        // 選択があればそれ（フォルダは中身ごと）、無ければ表示中のフォルダ全体
+        const target = getThemeTargets();
+        const selectedNodes = target.nodes.filter(n => n.type === 'link');
         if (initialTab !== 'settings' && !selectedNodes.length) {
-            toast('選択された項目の中にリンクがありません（フォルダのみ選択されています）', 'err');
+            toast('対象になるリンクがありません', 'err');
             return;
         }
 
         const overlay = document.createElement('div');
         overlay.className = 'modal-ov show';
         overlay.dataset.suite = '1';
-
-        const pDesc = {
-            'smart': '内蔵スマート分類器（推奨・ゼロ通信・即時・高精度）',
-            'chrome-ai': 'Chrome 組み込みAI (Gemini Nano / ローカル)',
-            'ollama': 'Ollama (ローカルLLM: 127.0.0.1:11434)',
-            'openai-compatible': 'OpenAI互換 / LM Studio / llama.cpp / クラウドAPI'
-        };
+        const tabBtn = (id, key, label) => `<button type="button" class="tab-btn ${initialTab === key ? 'active' : ''}" id="${id}" style="padding:4px 8px;font-size:11px">${label}</button>`;
+        const panel = (key, inner) => `<div data-panel="${key}" style="display:${initialTab === key ? 'block' : 'none'}">${inner}</div>`;
+        const targetBox = `<div style="background:rgba(13,110,253,0.06);border:1px solid rgba(13,110,253,0.2);padding:8px 12px;border-radius:6px;margin-bottom:12px;font-size:12px">🎯 <b>対象: ${escapeHtml(target.scope)}</b><br><span style="font-size:11px;color:var(--text-sub,#666)">項目やフォルダを選ぶと対象を絞れます。適用前に必ずプレビューで確認・解除できます。</span></div>`;
+        const providerOptions = AI_PROVIDER_ORDER.map(k => `<option value="${k}" ${cfg.provider === k ? 'selected' : ''}>${escapeHtml(P[k].long)}</option>`).join('');
+        const field = (label, input) => `<div><label style="display:block;font-size:11px;color:var(--text-sub,#666)">${label}</label>${input}</div>`;
+        const inputStyle = 'width:100%;padding:5px;box-sizing:border-box';
 
         overlay.innerHTML = `
             <div class="modal-box dlg-box" role="dialog" aria-modal="true" style="max-width:540px;width:95%">
                 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;border-bottom:1px solid var(--border,#ddd);padding-bottom:8px">
-                    <h3 style="margin:0;display:flex;align-items:center;gap:6px">✨ AIアシスタント</h3>
+                    <h3 style="margin:0">✨ AIアシスタント</h3>
                     <div style="display:flex;gap:4px">
-                        <button type="button" class="tab-btn ${initialTab === 'tag' ? 'active' : ''}" id="ai-tab-tag" style="padding:4px 8px;font-size:11px">🏷️ 自動タグ</button>
-                        <button type="button" class="tab-btn ${initialTab === 'organize' ? 'active' : ''}" id="ai-tab-org" style="padding:4px 8px;font-size:11px">📁 フォルダ整理</button>
-                        <button type="button" class="tab-btn ${initialTab === 'settings' ? 'active' : ''}" id="ai-tab-set" style="padding:4px 8px;font-size:11px">⚙️ AI設定</button>
+                        ${tabBtn('ai-tab-tag', 'tag', '🏷️ 自動タグ')}${tabBtn('ai-tab-org', 'organize', '📁 フォルダ整理')}${tabBtn('ai-tab-set', 'settings', '⚙️ AI設定')}
                     </div>
                 </div>
-
-                <!-- タブ1: 自動タグ付け -->
-                <div id="ai-panel-tag" style="display:${initialTab === 'tag' ? 'block' : 'none'}">
-                    <div style="background:rgba(13,110,253,0.06);border:1px solid rgba(13,110,253,0.2);padding:8px 12px;border-radius:6px;margin-bottom:12px;font-size:12px">
-                        🎯 <b>対象: 選択中の ${selectedNodes.length} 件のみ</b><br>
-                        <span style="font-size:11px;color:var(--text-sub,#666)">選択していない項目には一切手を付けません。適用前に必ずプレビューで確認・解除できます。</span>
-                    </div>
+                ${panel('tag', `
+                    ${targetBox}
                     <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;background:rgba(0,0,0,0.02);padding:10px;border-radius:6px;border:1px solid var(--border,#eee)">
                         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px">
                             <input type="checkbox" id="ai-chk-fetch" ${cfg.autoFetchMeta ? 'checked' : ''}>
                             <span>🌐 ページのタイトル・説明文を自動取得して精度向上（省通信・安全）</span>
                         </label>
-                        <div style="font-size:11px;color:var(--text-sub,#777)">
-                            現在の分類エンジン: <b>${pDesc[cfg.provider] || cfg.provider}</b>
-                        </div>
+                        <div style="font-size:11px;color:var(--text-sub,#777)">現在の分類エンジン: <b>${escapeHtml(P[cfg.provider]?.long || cfg.provider)}</b></div>
                     </div>
                     <div id="ai-prog-box" style="display:none;margin-bottom:12px">
-                        <div style="height:6px;background:#eee;border-radius:3px;overflow:hidden">
-                            <div id="ai-prog-bar" style="width:0;height:100%;background:var(--accent,#0056b3);transition:width .2s"></div>
-                        </div>
+                        <div style="height:6px;background:#eee;border-radius:3px;overflow:hidden"><div id="ai-prog-bar" style="width:0;height:100%;background:var(--accent,#0056b3);transition:width .2s"></div></div>
                         <div id="ai-prog-txt" style="font-size:11px;color:var(--text-sub,#777);text-align:center;margin-top:4px">準備中...</div>
                     </div>
                     <div class="m-acts">
-                        <button type="button" class="m-cancel">閉じる</button>
+                        <button type="button" class="m-cancel" id="ai-btn-close-tag">閉じる</button>
                         <button type="button" class="m-cancel" id="ai-btn-bg-tag" title="モーダルを閉じてバックグラウンドで並行処理" style="background:#7c3aed;color:#fff;border-color:#7c3aed">⚡ バックグラウンドで実行</button>
                         <button type="button" class="m-save" id="ai-btn-start-tag">候補を分析する</button>
-                    </div>
-                </div>
-
-                <!-- タブ2: フォルダ自動整理 -->
-                <div id="ai-panel-org" style="display:${initialTab === 'organize' ? 'block' : 'none'}">
-                    <div style="background:rgba(13,110,253,0.06);border:1px solid rgba(13,110,253,0.2);padding:8px 12px;border-radius:6px;margin-bottom:12px;font-size:12px">
-                        🎯 <b>対象: 選択中の ${selectedNodes.length} 件のみ</b>
-                    </div>
-                    <p style="font-size:12px;color:var(--text-sub,#666);margin:4px 0 12px">
-                        選択したリンクのタグや主カテゴリに基づき、自動的にフォルダへ振り分けます（Ctrl+Zでいつでも元に戻せます）。
-                    </p>
-                    <div class="m-acts">
-                        <button type="button" class="m-cancel">閉じる</button>
-                        <button type="button" class="m-save" id="ai-btn-start-org">選択項目をフォルダ整理</button>
-                    </div>
-                </div>
-
-                <!-- タブ3: AI設定 -->
-                <div id="ai-panel-set" style="display:${initialTab === 'settings' ? 'block' : 'none'}">
+                    </div>`)}
+                ${panel('organize', `
+                    ${targetBox}
+                    <p style="font-size:12px;color:var(--text-sub,#666);margin:4px 0 12px">選択したリンクのタグや主カテゴリに基づき、自動的にフォルダへ振り分けます（Ctrl+Zでいつでも元に戻せます）。</p>
+                    <div class="m-acts"><button type="button" class="m-cancel">閉じる</button><button type="button" class="m-save" id="ai-btn-start-org">選択項目をフォルダ整理</button></div>`)}
+                ${panel('settings', `
                     <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;font-size:12px">
-                        <div>
-                            <label style="font-weight:bold;display:block;margin-bottom:4px">分類エンジン:</label>
-                            <select id="cfg-ai-provider" style="width:100%;padding:6px;border-radius:4px;border:1px solid var(--border,#ccc)">
-                                <option value="smart" ${cfg.provider === 'smart' ? 'selected' : ''}>内蔵スマート分類器（推奨・ゼロ通信・即時・高精度）</option>
-                                <option value="chrome-ai" ${cfg.provider === 'chrome-ai' ? 'selected' : ''}>Chrome 組み込みAI (Gemini Nano / ローカル)</option>
-                                <option value="ollama" ${cfg.provider === 'ollama' ? 'selected' : ''}>Ollama (ローカルLLM)</option>
-                                <option value="openai-compatible" ${cfg.provider === 'openai-compatible' ? 'selected' : ''}>OpenAI互換 / LM Studio / クラウドAPI</option>
-                            </select>
+                        <div><label style="font-weight:bold;display:block;margin-bottom:4px">分類エンジン:</label>
+                            <select id="cfg-ai-provider" style="width:100%;padding:6px;border-radius:4px;border:1px solid var(--border,#ccc)">${providerOptions}</select></div>
+                        <div id="cfg-ai-ext-fields" style="display:${ai.isExternal(cfg.provider) ? 'flex' : 'none'};flex-direction:column;gap:8px">
+                            ${field('エンドポイントURL:', `<input type="text" id="cfg-ai-ep" value="${escapeHtml(cfg.endpoint)}" style="${inputStyle}">`)}
+                            ${field('モデル名:', `<input type="text" id="cfg-ai-model" value="${escapeHtml(cfg.model)}" placeholder="llama3.2 / mistral / gpt-4o-mini" style="${inputStyle}">`)}
+                            ${field('APIキー (ローカルLLMなら空欄でOK):', `<input type="password" id="cfg-ai-key" value="${escapeHtml(cfg.apiKey || '')}" style="${inputStyle}">`)}
                         </div>
-                        <div id="cfg-ai-ext-fields" style="display:${['ollama', 'openai-compatible'].includes(cfg.provider) ? 'flex' : 'none'};flex-direction:column;gap:8px">
-                            <div>
-                                <label style="display:block;font-size:11px;color:var(--text-sub,#666)">エンドポイントURL:</label>
-                                <input type="text" id="cfg-ai-ep" value="${escapeHtml(cfg.endpoint)}" style="width:100%;padding:5px;box-sizing:border-box">
-                            </div>
-                            <div>
-                                <label style="display:block;font-size:11px;color:var(--text-sub,#666)">モデル名:</label>
-                                <input type="text" id="cfg-ai-model" value="${escapeHtml(cfg.model)}" placeholder="llama3.2 / mistral / gpt-4o-mini" style="width:100%;padding:5px;box-sizing:border-box">
-                            </div>
-                            <div>
-                                <label style="display:block;font-size:11px;color:var(--text-sub,#666)">APIキー (ローカルLLMなら空欄でOK):</label>
-                                <input type="password" id="cfg-ai-key" value="${escapeHtml(cfg.apiKey || '')}" style="width:100%;padding:5px;box-sizing:border-box">
-                            </div>
-                        </div>
-                        <div>
-                            <button type="button" class="btn-sub" id="cfg-ai-test" style="padding:5px 10px;font-size:11px">🔌 接続テスト</button>
-                            <span id="cfg-ai-test-result" style="margin-left:8px;font-size:11px"></span>
-                        </div>
+                        <div><button type="button" class="btn-sub" id="cfg-ai-test" style="padding:5px 10px;font-size:11px">🔌 接続テスト</button><span id="cfg-ai-test-result" style="margin-left:8px;font-size:11px"></span></div>
+                        <div style="border-top:1px solid var(--border,#eee);padding-top:10px"><button type="button" class="btn-sub" id="cfg-llama-open" style="padding:5px 10px;font-size:11px">🦙 埋め込みサーバー（llama.cpp）の起動・停止…</button></div>
                     </div>
-                    <div class="m-acts">
-                        <button type="button" class="m-cancel">閉じる</button>
-                        <button type="button" class="m-save" id="cfg-ai-save">設定を保存</button>
-                    </div>
-                </div>
+                    <div class="m-acts"><button type="button" class="m-cancel">閉じる</button><button type="button" class="m-save" id="cfg-ai-save">設定を保存</button></div>`)}
             </div>`;
-
         document.body.appendChild(overlay);
 
+        const $o = sel => overlay.querySelector(sel);
         const close = () => overlay.remove();
-        overlay.querySelectorAll('.m-cancel').forEach(b => b.onclick = close);
+        overlay.querySelectorAll('.m-cancel').forEach(b => { if (!b.id) b.onclick = close; });
+        $o('#ai-btn-close-tag').onclick = close;
         overlay.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
         overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(); });
 
-        // タブ切替
-        const switchTab = (tab) => {
-            overlay.querySelector('#ai-panel-tag').style.display = tab === 'tag' ? 'block' : 'none';
-            overlay.querySelector('#ai-panel-org').style.display = tab === 'organize' ? 'block' : 'none';
-            overlay.querySelector('#ai-panel-set').style.display = tab === 'settings' ? 'block' : 'none';
-            overlay.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-            if (tab === 'tag') overlay.querySelector('#ai-tab-tag').classList.add('active');
-            if (tab === 'organize') overlay.querySelector('#ai-tab-org').classList.add('active');
-            if (tab === 'settings') overlay.querySelector('#ai-tab-set').classList.add('active');
+        const tabs = { tag: '#ai-tab-tag', organize: '#ai-tab-org', settings: '#ai-tab-set' };
+        const switchTab = tab => {
+            overlay.querySelectorAll('[data-panel]').forEach(p => { p.style.display = p.dataset.panel === tab ? 'block' : 'none'; });
+            for (const [key, sel] of Object.entries(tabs)) $o(sel).classList.toggle('active', key === tab);
         };
-        overlay.querySelector('#ai-tab-tag').onclick = () => switchTab('tag');
-        overlay.querySelector('#ai-tab-org').onclick = () => switchTab('organize');
-        overlay.querySelector('#ai-tab-set').onclick = () => switchTab('settings');
+        for (const [key, sel] of Object.entries(tabs)) $o(sel).onclick = () => switchTab(key);
 
-        // 設定プロバイダー切替
-        const provSelect = overlay.querySelector('#cfg-ai-provider');
+        // 設定フォーム ⇄ config
+        const provSelect = $o('#cfg-ai-provider');
+        const readForm = () => ({
+            ...getAiConfig(),
+            provider: provSelect.value,
+            endpoint: $o('#cfg-ai-ep')?.value?.trim() || (provSelect.value === 'ollama' ? 'http://127.0.0.1:11434' : getAiConfig().endpoint),
+            model: $o('#cfg-ai-model')?.value?.trim() || 'llama3.2',
+            apiKey: $o('#cfg-ai-key')?.value?.trim() || '',
+            autoFetchMeta: !!$o('#ai-chk-fetch')?.checked
+        });
         provSelect.onchange = () => {
-            const isExt = ['ollama', 'openai-compatible'].includes(provSelect.value);
-            overlay.querySelector('#cfg-ai-ext-fields').style.display = isExt ? 'flex' : 'none';
-            if (provSelect.value === 'ollama' && !overlay.querySelector('#cfg-ai-ep').value) {
-                overlay.querySelector('#cfg-ai-ep').value = 'http://127.0.0.1:11434';
-            }
+            $o('#cfg-ai-ext-fields').style.display = ai.isExternal(provSelect.value) ? 'flex' : 'none';
+            if (provSelect.value === 'ollama' && !$o('#cfg-ai-ep').value) $o('#cfg-ai-ep').value = 'http://127.0.0.1:11434';
         };
-
-        // 接続テスト
-        overlay.querySelector('#cfg-ai-test').onclick = async () => {
-            const resEl = overlay.querySelector('#cfg-ai-test-result');
+        $o('#cfg-ai-test').onclick = async () => {
+            const resEl = $o('#cfg-ai-test-result');
             resEl.textContent = '⏳ テスト中...';
-            const tempCfg = {
-                provider: provSelect.value,
-                endpoint: overlay.querySelector('#cfg-ai-ep')?.value?.trim() || '',
-                model: overlay.querySelector('#cfg-ai-model')?.value?.trim() || '',
-                apiKey: overlay.querySelector('#cfg-ai-key')?.value?.trim() || ''
-            };
-            const r = await testAiConnection(tempCfg);
+            const r = await ai.testConnection(readForm());
             resEl.textContent = (r.ok ? '✅ ' : '❌ ') + r.message;
             resEl.style.color = r.ok ? 'var(--green,#198754)' : 'var(--red,#dc3545)';
         };
-
-        // 設定保存
-        overlay.querySelector('#cfg-ai-save').onclick = () => {
-            const newCfg = {
-                provider: provSelect.value,
-                endpoint: overlay.querySelector('#cfg-ai-ep')?.value?.trim() || 'http://127.0.0.1:11434',
-                model: overlay.querySelector('#cfg-ai-model')?.value?.trim() || 'llama3.2',
-                apiKey: overlay.querySelector('#cfg-ai-key')?.value?.trim() || '',
-                autoFetchMeta: !!overlay.querySelector('#ai-chk-fetch')?.checked
-            };
-            setAiConfig(newCfg);
+        $o('#cfg-ai-save').onclick = () => {
+            ai.setConfig(readForm());
             toast('AI設定を保存しました', 'ok');
-            if (selCount > 0) switchTab('tag');
-            else close();
+            if (selectedNodes.length) switchTab('tag'); else close();
         };
 
-        // フォルダ自動整理実行（選択中項目のみ）
-        overlay.querySelector('#ai-btn-start-org')?.addEventListener('click', async () => {
-            close();
-            let moved = 0;
-            editorMutate(() => {
-                for (const node of selectedNodes) {
-                    const tags = node.tags || [];
-                    const cat = tags.find(t => ['開発・技術', 'AI・機械学習', 'デザイン・UI/UX', '学習・ドキュメント', 'ツール・サービス', 'ビジネス・仕事', 'ニュース・情報', 'エンタメ・メディア', '金融・投資', 'ショッピング・生活', 'セキュリティ'].includes(t)) || (tags.length ? tags[0] : 'その他');
+        $o('#ai-btn-start-org').onclick = () => { close(); organizeSelectedIntoFolders(selectedNodes); };
+        $o('#cfg-llama-open').onclick = () => { close(); showLlamaServerDialog(); };
 
-                    // 該当カテゴリのフォルダをルートで探す、なければ作成
-                    let targetFolder = editorTree.find(n => n.type === 'folder' && n.title === cat);
-                    if (!targetFolder) {
-                        targetFolder = {
-                            id: generateEditorId(),
-                            type: 'folder',
-                            title: cat,
-                            tags: [],
-                            rating: 0,
-                            addDate: Math.floor(Date.now() / 1000),
-                            children: []
-                        };
-                        editorTree.push(targetFolder);
-                    }
+        // 分析開始（設定はフォームの autoFetch だけ反映して保存。エンジン設定は設定タブ保存時のみ）
+        const currentRunOptions = () => {
+            const doFetch = !!$o('#ai-chk-fetch')?.checked;
+            if (doFetch !== getAiConfig().autoFetchMeta) ai.setConfig({ ...getAiConfig(), autoFetchMeta: doFetch });
+            return { doFetch, cfg: getAiConfig() };
+        };
+        $o('#ai-btn-bg-tag').onclick = () => { const o = currentRunOptions(); close(); TagDock.start(selectedNodes, o); };
 
-                    // 現在の親から削除してターゲットフォルダに移動
-                    const parentArr = editorParentArrayById.get(node.id);
-                    if (parentArr && parentArr !== targetFolder.children) {
-                        const idx = parentArr.indexOf(node);
-                        if (idx !== -1) {
-                            parentArr.splice(idx, 1);
-                            targetFolder.children.push(node);
-                            moved++;
-                        }
-                    }
-                }
-                return moved > 0;
-            });
-            toast(`選択中の ${moved} 件をカテゴリ別フォルダへ整理しました（Ctrl+Zで元に戻せます）`, 'ok');
-        });
-
-        // ⚡ バックグラウンドで実行ボタン
-        const bgBtn = overlay.querySelector('#ai-btn-bg-tag');
-        if (bgBtn) {
-            bgBtn.onclick = () => {
-                const doFetch = !!overlay.querySelector('#ai-chk-fetch')?.checked;
-                const currentCfg = getAiConfig();
-                close();
-                BackgroundBatchQueue.startTagAnalysis(selectedNodes, { doFetch, cfg: currentCfg });
-            };
-        }
-
-        // タグ候補分析実行（【厳格】選択中項目のみ対象・上限足切りなし）
-        overlay.querySelector('#ai-btn-start-tag').onclick = async () => {
-            const doFetch = !!overlay.querySelector('#ai-chk-fetch')?.checked;
-
-            // 15件以上は【選ばせる】（勝手にモーダルを閉じて切替しない・前は勝手に閉じて混乱の元だった）
+        $o('#ai-btn-start-tag').onclick = async () => {
+            const opts = currentRunOptions();
             if (selectedNodes.length >= 15) {
                 const goBg = await uiConfirm(
-                    `選択が多めです（${selectedNodes.length} 件）。\n\n⚡ バックグラウンド実行: 画面を操作しながら右下ドックで進行確認・一時停止・中止でき、完了後にレビューしてから適用できます。\n\n▶ このまま実行: この画面で進捗を見ながら終了まで待ちます（完了後すぐプレビュー確認に進みます）。`,
-                    {
-                        title: '実行モードの選択',
-                        okLabel: '⚡ バックグラウンドで実行',
-                        cancelLabel: '▶ このまま実行する'
-                    }
+                    `選択が多めです（${selectedNodes.length} 件）。\n\n⚡ バックグラウンド実行: 画面を操作しながら右下ドックで進行確認・一時停止・中止でき、完了後にレビューしてから適用できます。\n\n▶ このまま実行: この画面で進捗を見ながら終了まで待ちます。`,
+                    { title: '実行モードの選択', okLabel: '⚡ バックグラウンドで実行', cancelLabel: '▶ このまま実行する' }
                 );
-                if (goBg) {
-                    close();
-                    BackgroundBatchQueue.startTagAnalysis(selectedNodes, { doFetch, cfg: getAiConfig() });
-                    return;
-                }
+                if (goBg) { close(); TagDock.start(selectedNodes, opts); return; }
             }
-
-            const progBox = overlay.querySelector('#ai-prog-box');
-            const progBar = overlay.querySelector('#ai-prog-bar');
-            const progTxt = overlay.querySelector('#ai-prog-txt');
-            const startBtn = overlay.querySelector('#ai-btn-start-tag');
-            progBox.style.display = 'block';
+            const startBtn = $o('#ai-btn-start-tag');
+            $o('#ai-prog-box').style.display = 'block';
             startBtn.disabled = true;
-
-            const changes = [];
-            let fetched = 0;
-            const currentCfg = getAiConfig();
-            const total = selectedNodes.length;
-
-            for (let i = 0; i < total; i++) {
-                const node = selectedNodes[i];
-                progBar.style.width = `${Math.round(((i + 1) / total) * 100)}%`;
-                progTxt.textContent = `分析中 (${i + 1}/${total}): ${node.title || node.url}`;
-
-                let meta = {};
-                if (doFetch && typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-                    try {
-                        const res = await chrome.runtime.sendMessage({ type: 'bookmark-metadata', url: node.url });
-                        if (res?.ok) { meta = res.metadata || {}; fetched++; }
-                    } catch {}
+            const out = await ai.analyzeMany(selectedNodes, {
+                ...opts, concurrency: 1,
+                onProgress: (s, n) => {
+                    $o('#ai-prog-bar').style.width = `${Math.round((s.done / s.total) * 100)}%`;
+                    $o('#ai-prog-txt').textContent = `分析中 (${s.done}/${s.total}): ${n.title || n.url}`;
                 }
-
-                let found = [];
-                if (currentCfg.provider !== 'smart') {
-                    try {
-                        const llmTags = await callLlmTags(node, meta, currentCfg);
-                        if (llmTags.length) {
-                            found = llmTags.map(t => ({ tag: t, score: 10, reasons: [pDesc[currentCfg.provider] || 'LLM'] }));
-                        }
-                    } catch {
-                        found = suggestBookmarkTags(node, meta);
-                    }
-                } else {
-                    found = suggestBookmarkTags(node, meta);
-                }
-
-                const have = new Set(normalizeTags(node.tags).map(t => t.toLowerCase()));
-                // 既存のタグと重複しない候補のみリストアップ
-                const candidateTags = found.filter(f => !have.has(f.tag.toLowerCase()));
-                if (candidateTags.length) {
-                    changes.push([node, candidateTags, changes.length]);
-                }
-            }
-
+            });
             close();
-
-            if (!changes.length) {
-                toast(`新しいタグ候補はありませんでした（選択中の ${total} 件を分析完了）`);
-                return;
-            }
-
-            // 【プレビュー確認画面】勝手に適用せず、ユーザーがチェックしたものだけを適用する
-            const reviewOverlay = document.createElement('div');
-            reviewOverlay.className = 'modal-ov show';
-            reviewOverlay.dataset.suite = '1';
-
-            const rows = changes.map(([node, tags, i]) => `
-                <div style="padding:10px 0;border-bottom:1px solid var(--border,#ddd)">
-                    <div style="font-weight:bold;font-size:12px;margin-bottom:4px">${escapeHtml(node.title || node.url)}</div>
-                    <div style="font-size:11px;color:var(--text-sub,#777);margin-bottom:6px">${escapeHtml(node.url)}</div>
-                    <div style="display:flex;flex-wrap:wrap;gap:6px">
-                        ${tags.map((f, j) => `
-                            <label style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;background:var(--accent-bg,#ebf8ff);border:1px solid var(--border,#bde0fe);border-radius:12px;font-size:11px;cursor:pointer" title="${escapeHtml((f.reasons || []).join(' / '))}">
-                                <input type="checkbox" checked data-prop="${i}" data-idx="${j}">
-                                <span>${escapeHtml(f.tag)}</span>
-                            </label>
-                        `).join('')}
-                    </div>
-                </div>
-            `).join('');
-
-            reviewOverlay.innerHTML = `
-                <div class="modal-box dlg-box" role="dialog" aria-modal="true" style="max-width:580px;width:95%">
-                    <h3 style="margin:0 0 6px">🏷️ タグ候補の確認 (${changes.length} 件)</h3>
-                    <p style="font-size:12px;color:var(--text-sub,#666);margin:0 0 10px">
-                        不要なタグのチェックを外してから適用できます。適用したタグは学習辞書に記録されます（Ctrl+Zで取り消し可能）。
-                    </p>
-                    <div style="max-height:55vh;overflow-y:auto;border:1px solid var(--border,#eee);border-radius:6px;padding:0 10px">
-                        ${rows}
-                    </div>
-                    <div class="m-acts">
-                        <button type="button" class="m-cancel">キャンセル（適用しない）</button>
-                        <button type="button" class="m-save" id="ai-review-apply">チェックしたタグを適用</button>
-                    </div>
-                </div>`;
-
-            document.body.appendChild(reviewOverlay);
-            const closeReview = () => reviewOverlay.remove();
-            reviewOverlay.querySelector('.m-cancel').onclick = closeReview;
-            reviewOverlay.addEventListener('keydown', e => { if (e.key === 'Escape') closeReview(); });
-            reviewOverlay.addEventListener('mousedown', e => { if (e.target === reviewOverlay) closeReview(); });
-
-            reviewOverlay.querySelector('#ai-review-apply').onclick = () => {
-                const adds = new Map();
-                reviewOverlay.querySelectorAll('input[data-prop]:checked').forEach(box => {
-                    const [node, tags] = changes[Number(box.dataset.prop)];
-                    if (!adds.has(node)) adds.set(node, []);
-                    adds.get(node).push(tags[Number(box.dataset.idx)].tag);
-                });
-
-                // ユーザー学習辞書へ保存
-                try {
-                    const rules = getUserTagRules();
-                    let changed = false;
-                    for (const [node, tags] of adds) {
-                        const host = (getDomain(node.url) || '').toLowerCase();
-                        for (const t of tags) {
-                            if (host && !rules.some(r => r.pattern === host && r.tag === t)) {
-                                rules.push({ pattern: host, tag: t });
-                                changed = true;
-                            }
-                        }
-                    }
-                    if (changed) localStorage.setItem('bmt_user_tag_rules', JSON.stringify(rules.slice(-300)));
-                } catch {}
-
-                if (adds.size) {
-                    editorMutate(() => {
-                        for (const [node, tags] of adds) {
-                            node.tags = [...normalizeTags(node.tags), ...tags];
-                        }
-                        return true;
-                    });
-                }
-                closeReview();
-                toast(`${adds.size} 件のブックマークにタグを適用しました（Ctrl+Zで取り消せます）`, 'ok');
-            };
+            finishTagAnalysis(out);
         };
     }
 
     const autoTagSelectedBookmarks = () => showAiAssistantDialog('tag');
+
+    // ═══════════════════════════════════════════════════════════════
+    // 🧠 埋め込み（llama.cpp）: サーバー起動 / 意味検索 / テーマ整理
+    // ═══════════════════════════════════════════════════════════════
+
+    let editorSemanticMode = false;
+    let editorSemanticResults = null; // { query, items: [{ node, score, path }] }
+    let editorSemanticPending = '';
+    let semanticAbort = null;
+
+    const LLAMA_STATE_LABEL = {
+        ready: '🟢 稼働中',
+        starting: '🟡 起動中…',
+        stopped: '⚪ 停止中',
+        unknown: '⚪ 未確認'
+    };
+    const DEFAULT_EMBED_ENDPOINT = BmtEmbed.DEFAULT_CONFIG.endpoint;
+
+    async function refreshLlamaBadge() {
+        const badge = $('#sb-llama-status');
+        if (!badge) return;
+        const ready = await embed.health();
+        badge.textContent = '🦙 埋め込み: ' + (ready ? '稼働中' : '停止中');
+        badge.classList.toggle('on', ready);
+    }
+
+    function llamaSetupHtml(res) {
+        const id = res?.extensionId || globalThis.chrome?.runtime?.id || '<拡張ID>';
+        const cmd = `powershell -ExecutionPolicy Bypass -File native-host\\install.ps1 -ExtensionId ${id}`;
+        return `
+            <div style="background:rgba(255,193,7,0.1);border:1px solid rgba(255,193,7,0.5);padding:10px;border-radius:6px;font-size:12px;line-height:1.6">
+                <b>初回だけセットアップが必要です</b>（Chrome から llama-server を起動する許可の登録）<br>
+                拡張フォルダ <code>my-bookmark-manager</code> で次のコマンドを1回実行し、拡張機能を再読み込みしてください。
+                <div style="display:flex;gap:6px;margin-top:6px">
+                    <input type="text" readonly value="${escapeHtml(cmd)}" style="flex:1;font-family:monospace;font-size:11px;padding:4px">
+                    <button type="button" class="btn-sub" data-copy="${escapeHtml(cmd)}" style="padding:4px 8px;font-size:11px">📋 コピー</button>
+                </div>
+                <div style="color:var(--text-sub,#777);font-size:11px;margin-top:4px">${res?.code === 'host-forbidden' ? '⚠️ 登録済みですが拡張IDが一致しません。上のコマンドで登録し直してください。' : '管理者権限は不要です（HKCU に登録）。'}</div>
+            </div>`;
+    }
+
+    async function waitForEmbedServer(timeoutMs = 60000) {
+        const end = Date.now() + timeoutMs;
+        while (Date.now() < end) {
+            if (await embed.health()) return true;
+            await new Promise(r => setTimeout(r, 1000));
+        }
+        return false;
+    }
+
+    /** サーバーが起動していなければ起動する（ワンボタン）。成功で true */
+    async function ensureEmbedServer() {
+        if (await embed.health()) return true;
+        setStatus('🦙 llama.cpp 埋め込みサーバーを起動しています…');
+        const res = await embed.serverStart();
+        const ready = res.ok && (res.ready || await waitForEmbedServer());
+        refreshLlamaBadge();
+        if (ready) {
+            toast('🦙 埋め込みサーバーを起動しました', 'ok');
+            return true;
+        }
+        setStatus('🦙 埋め込みサーバーを起動できませんでした');
+        showLlamaServerDialog(res);
+        return false;
+    }
+
+    function showLlamaServerDialog(lastResult = null) {
+        document.querySelector('.modal-ov[data-llama]')?.remove();
+        const cfg = embed.getConfig();
+        const overlay = document.createElement('div');
+        overlay.className = 'modal-ov show';
+        overlay.dataset.suite = '1';
+        overlay.dataset.llama = '1';
+        overlay.innerHTML = `
+            <div class="modal-box dlg-box" role="dialog" aria-modal="true" style="max-width:540px;width:95%">
+                <h3 style="margin:0 0 10px">🦙 llama.cpp 埋め込みサーバー</h3>
+                <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:13px">
+                    <span id="llm-state" style="font-weight:bold">${LLAMA_STATE_LABEL.unknown}</span>
+                    <span id="llm-detail" style="font-size:11px;color:var(--text-sub,#777);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1"></span>
+                </div>
+                <div style="display:flex;gap:8px;margin-bottom:12px">
+                    <button type="button" class="m-save" id="llm-start" style="flex:1">▶ 起動</button>
+                    <button type="button" class="m-cancel" id="llm-stop">■ 停止</button>
+                </div>
+                <div id="llm-msg" style="font-size:12px;margin-bottom:10px"></div>
+                <details style="font-size:12px;margin-bottom:10px">
+                    <summary style="cursor:pointer">詳細設定</summary>
+                    <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+                        <label>エンドポイント <input type="text" id="llm-ep" value="${escapeHtml(cfg.endpoint)}" style="width:100%;padding:5px;box-sizing:border-box"></label>
+                        <div style="font-size:11px;color:var(--text-sub,#777)">起動する exe・モデル・ポートは <code>native-host\\llama_host.config.json</code> で変更できます。</div>
+                        <div style="display:flex;align-items:center;gap:8px"><span id="llm-cache">キャッシュ: …</span><button type="button" class="btn-sub" id="llm-clear" style="padding:3px 8px;font-size:11px">🗑️ キャッシュ削除</button></div>
+                    </div>
+                </details>
+                <div class="m-acts"><button type="button" class="m-cancel" id="llm-close">閉じる</button></div>
+            </div>`;
+        document.body.appendChild(overlay);
+
+        const $o = sel => overlay.querySelector(sel);
+        const close = () => overlay.remove();
+        $o('#llm-close').onclick = close;
+        overlay.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+        overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(); });
+        overlay.addEventListener('click', e => {
+            const copy = e.target.closest('[data-copy]');
+            if (copy) navigator.clipboard.writeText(copy.dataset.copy).then(() => toast('コピーしました', 'ok'));
+        });
+
+        const showResult = res => {
+            const msg = $o('#llm-msg');
+            if (!res || res.ok) { msg.innerHTML = res?.error ? `⚠️ ${escapeHtml(res.error)}` : ''; return; }
+            if (res.code === 'host-missing' || res.code === 'host-forbidden') { msg.innerHTML = llamaSetupHtml(res); return; }
+            msg.innerHTML = `<div style="color:var(--red,#dc3545)">❌ ${escapeHtml(res.error || '失敗しました')}</div>` +
+                (res.log ? `<pre style="font-size:10px;max-height:140px;overflow:auto;background:rgba(0,0,0,0.04);padding:6px">${escapeHtml(res.log)}</pre>` : '');
+        };
+
+        const refresh = async () => {
+            const [ready, st] = await Promise.all([embed.health(), embed.serverStatus()]);
+            const state = ready ? 'ready' : st.ok && st.running ? 'starting' : 'stopped';
+            $o('#llm-state').textContent = LLAMA_STATE_LABEL[state];
+            $o('#llm-detail').textContent = st.ok
+                ? `${st.endpoint} · ${String(st.model || '').split(/[\\/]/).pop()}`
+                : (ready ? embed.getConfig().endpoint : '');
+            $o('#llm-start').disabled = ready;
+            $o('#llm-stop').disabled = !(st.ok && st.running);
+            if (!st.ok && !ready && !lastResult) showResult(st);
+            embed.cacheCount().then(n => { $o('#llm-cache').textContent = `キャッシュ: ${n} 件`; }).catch(() => {});
+            refreshLlamaBadge();
+        };
+
+        $o('#llm-ep').onchange = () => {
+            embed.setConfig({ endpoint: $o('#llm-ep').value.trim() || DEFAULT_EMBED_ENDPOINT });
+            refresh();
+        };
+        $o('#llm-start').onclick = async () => {
+            $o('#llm-start').disabled = true;
+            $o('#llm-state').textContent = LLAMA_STATE_LABEL.starting;
+            $o('#llm-msg').textContent = 'モデルを読み込んでいます…';
+            const res = await embed.serverStart();
+            lastResult = res;
+            showResult(res);
+            if (res.ok && !res.ready) await waitForEmbedServer(30000);
+            await refresh();
+        };
+        $o('#llm-stop').onclick = async () => {
+            const res = await embed.serverStop();
+            lastResult = res;
+            showResult(res);
+            await refresh();
+        };
+        $o('#llm-clear').onclick = async () => {
+            await embed.clearCache();
+            toast('埋め込みキャッシュを削除しました', 'ok');
+            refresh();
+        };
+
+        if (lastResult) showResult(lastResult);
+        refresh();
+    }
+
+    // ── 意味検索 ──
+
+    function setSemanticMode(on) {
+        editorSemanticMode = on;
+        editorSemanticResults = null;
+        semanticAbort?.abort();
+        $('#tb-semantic-search')?.classList.toggle('active', on);
+        const input = $('#ed-search-input');
+        if (!('defaultPlaceholder' in input.dataset)) input.dataset.defaultPlaceholder = input.placeholder || '';
+        input.placeholder = on ? '🧠 意味で検索（例: 機械学習の入門）… Enterで実行' : input.dataset.defaultPlaceholder;
+        if (on) {
+            openSearchBar();
+            if (editorSearch) runSemanticSearch(editorSearch);
+        }
+        renderEditorContent();
+    }
+
+    function openSearchBar() {
+        const input = $('#ed-search-input');
+        if (input.offsetParent === null) $('#btn-search')?.click();
+        input.focus();
+    }
+
+    const scheduleSemanticSearch = debounce(query => runSemanticSearch(query), 600);
+
+    async function runSemanticSearch(query) {
+        query = String(query || '').trim();
+        if (!editorSemanticMode) return;
+        if (!query) {
+            semanticAbort?.abort();
+            editorSemanticResults = null;
+            renderEditorContent();
+            return;
+        }
+        if (editorSemanticResults?.query === query || editorSemanticPending === query) return;
+        semanticAbort?.abort();
+
+        const controller = new AbortController();
+        semanticAbort = controller;
+        editorSemanticPending = query;
+
+        try {
+            if (!(await ensureEmbedServer())) { setSemanticMode(false); return; }
+            const flat = collectAllLinksFlat(editorTree);
+            const pathById = new Map(flat.map(r => [r.node.id, r.path]));
+            const results = await embed.search(query, flat.map(r => r.node), {
+                signal: controller.signal,
+                limit: 300,
+                onProgress: (done, total) => {
+                    if (done < total) setStatus(`🧠 ブックマークを埋め込み中… ${done}/${total}（初回のみ。以降はキャッシュ）`);
+                }
+            });
+            if (controller.signal.aborted) return;
+            editorSemanticResults = {
+                query,
+                items: results.map(r => ({ ...r, path: pathById.get(r.node.id) || 'Root' }))
+            };
+            setStatus(`🧠 意味検索: 「${query}」に近い順に ${results.length} 件`);
+        } catch (error) {
+            if (error?.name === 'AbortError') return;
+            console.error(error);
+            toast(`意味検索エラー: ${error.message}`, 'err');
+        } finally {
+            if (semanticAbort === controller) {
+                semanticAbort = null;
+                editorSemanticPending = '';
+                renderEditorContent();
+            }
+        }
+    }
+
+    function buildSemanticRecords() {
+        if (!editorSemanticResults || editorSemanticResults.query !== editorSearch) return [];
+        const allowed = new Set(applyEditorFilters(editorSemanticResults.items.map(r => r.node)).map(n => n.id));
+        const items = editorSemanticResults.items.filter(r => allowed.has(r.node.id) && editorFind(r.node.id));
+        return items.map((r, index) => ({
+            node: r.node,
+            index,
+            total: items.length,
+            searchPath: `🧠 ${Math.round(r.score * 100)}% · ${r.path}`
+        }));
+    }
+
+    // ── テーマ整理（意味の近さでフォルダ分け） ──
+
+    function getThemeTargets() {
+        const picked = new Map();
+        for (const id of editorSelection) {
+            const node = editorFind(id);
+            if (!node) continue;
+            if (node.type === 'folder') collectAllLinksFlat(node.children).forEach(r => picked.set(r.node.id, r.node));
+            else picked.set(node.id, node);
+        }
+        if (picked.size) return { nodes: [...picked.values()], scope: `選択中の ${picked.size} 件` };
+        const folder = editorPath.length ? editorFind(editorPath.at(-1).id) : null;
+        const nodes = collectAllLinksFlat(folder ? folder.children : editorTree).map(r => r.node);
+        return { nodes, scope: folder ? `フォルダ「${folder.title}」内の ${nodes.length} 件` : `全 ${nodes.length} 件` };
+    }
+
+    async function showEmbedThemeDialog() {
+        const { nodes, scope } = getThemeTargets();
+        if (nodes.length < 4) {
+            toast('テーマ整理には 4 件以上のリンクが必要です（項目を選択するか、フォルダを開いてください）', 'err');
+            return;
+        }
+        if (!(await ensureEmbedServer())) return;
+
+        const overlay = document.createElement('div');
+        overlay.className = 'modal-ov show';
+        overlay.dataset.suite = '1';
+        const autoK = Math.max(2, Math.min(15, Math.round(Math.sqrt(nodes.length / 2))));
+        overlay.innerHTML = `
+            <div class="modal-box dlg-box" role="dialog" aria-modal="true" style="max-width:640px;width:95%;max-height:88vh;display:flex;flex-direction:column">
+                <h3 style="margin:0 0 6px">🧭 テーマ整理（意味の近さでフォルダ分け）</h3>
+                <div style="font-size:12px;color:var(--text-sub,#666);margin-bottom:8px">🎯 対象: ${escapeHtml(scope)} — 新しいフォルダ「🧭 テーマ整理」の中へ移動します（Ctrl+Zで元に戻せます）</div>
+                <div style="display:flex;align-items:center;gap:8px;font-size:12px;margin-bottom:8px">
+                    テーマ数 <input type="number" id="th-k" min="2" max="15" value="${autoK}" style="width:56px;padding:3px">
+                    <button type="button" class="btn-sub" id="th-run" style="padding:4px 10px;font-size:11px">🔄 再計算</button>
+                    <span id="th-prog" style="color:var(--text-sub,#777)"></span>
+                </div>
+                <div id="th-groups" style="overflow:auto;flex:1;min-height:120px;border:1px solid var(--border,#ddd);border-radius:6px;padding:6px"></div>
+                <div class="m-acts" style="margin-top:10px"><button type="button" class="m-cancel" id="th-close">キャンセル</button><button type="button" class="m-save" id="th-apply" disabled>フォルダに振り分ける</button></div>
+            </div>`;
+        document.body.appendChild(overlay);
+        const $o = sel => overlay.querySelector(sel);
+        const controller = new AbortController();
+        const close = () => { controller.abort(); overlay.remove(); };
+        $o('#th-close').onclick = close;
+        overlay.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+
+        let groups = [];
+        const render = () => {
+            $o('#th-groups').innerHTML = groups.map((g, i) => `
+                <div style="padding:6px;border-bottom:1px solid var(--border,#eee)">
+                    <div style="display:flex;align-items:center;gap:6px">
+                        <input type="checkbox" data-use="${i}" checked title="このテーマを振り分ける">
+                        <input type="text" data-label="${i}" value="${escapeHtml(g.label)}" style="flex:1;padding:3px;font-weight:bold">
+                        <span style="font-size:11px;color:var(--text-sub,#777);white-space:nowrap">${g.nodes.length} 件</span>
+                    </div>
+                    <div style="font-size:11px;color:var(--text-sub,#777);margin:3px 0 0 22px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${g.nodes.slice(0, 4).map(n => escapeHtml(n.title || n.url)).join(' / ')}${g.nodes.length > 4 ? ' …' : ''}</div>
+                </div>`).join('');
+            $o('#th-apply').disabled = !groups.length;
+        };
+        const run = async () => {
+            $o('#th-apply').disabled = true;
+            $o('#th-run').disabled = true;
+            try {
+                groups = await embed.cluster(nodes, {
+                    k: Number($o('#th-k').value) || autoK,
+                    signal: controller.signal,
+                    onProgress: (d, t) => { $o('#th-prog').textContent = d < t ? `埋め込み中… ${d}/${t}` : ''; }
+                });
+                $o('#th-prog').textContent = '';
+                render();
+            } catch (error) {
+                if (error?.name !== 'AbortError') $o('#th-prog').textContent = `❌ ${error.message}`;
+            } finally {
+                $o('#th-run').disabled = false;
+            }
+        };
+        $o('#th-run').onclick = run;
+        $o('#th-apply').onclick = () => {
+            const chosen = groups
+                .map((g, i) => ({
+                    ...g,
+                    label: $o(`[data-label="${i}"]`).value.trim() || g.label,
+                    use: $o(`[data-use="${i}"]`).checked
+                }))
+                .filter(g => g.use);
+            close();
+            applyThemeGroups(chosen);
+        };
+        run();
+    }
+
+    function applyThemeGroups(groups) {
+        if (!groups.length) return;
+        let moved = 0;
+        const now = Math.floor(Date.now() / 1000);
+        const newFolder = title => ({ id: generateEditorId(), type: 'folder', title, tags: [], rating: 0, addDate: now, children: [] });
+        editorMutate(() => {
+            const parent = newFolder(`🧭 テーマ整理 ${new Date().toLocaleDateString('ja-JP')}`);
+            for (const g of groups) {
+                const folder = newFolder(g.label);
+                for (const node of g.nodes) {
+                    const arr = editorParentArrayById.get(node.id);
+                    const idx = arr ? arr.indexOf(node) : -1;
+                    if (idx === -1) continue;
+                    arr.splice(idx, 1);
+                    folder.children.push(node);
+                    moved++;
+                }
+                if (folder.children.length) parent.children.push(folder);
+            }
+            if (!moved) return false;
+            editorTree.push(parent);
+            return true;
+        });
+        toast(moved
+            ? `🧭 ${moved} 件を ${groups.length} テーマに振り分けました（Ctrl+Zで元に戻せます）`
+            : '移動できる項目がありませんでした', moved ? 'ok' : 'err');
+    }
+
 
     // 選択中アイテムのタグを一発で全消去（フォルダ選択時は配下もまとめて剥がす・Undo対応）
     function clearSelectedTags() {
@@ -4650,6 +4494,10 @@
     }
 
     function buildVisibleRecords() {
+        if (editorSemanticMode && editorSearch) {
+            return buildSemanticRecords();
+        }
+
         if (editorShowDuplicates) {
             computeDuplicateIds();
         }
@@ -4755,7 +4603,9 @@
             list.innerHTML =
                 '<div class="ed-empty">' +
                 `<span class="big-ico">${filtered ? '🔍' : '📭'}</span>` +
-                `<span>${filtered ? '結果なし' : 'このフォルダは空です'}</span>` +
+                `<span>${editorSemanticMode && editorSearch
+                    ? (editorSemanticPending ? '🧠 意味検索中…' : editorSemanticResults ? '結果なし' : 'Enter で意味検索')
+                    : filtered ? '結果なし' : 'このフォルダは空です'}</span>` +
                 '</div>';
 
             return;
@@ -6818,6 +6668,10 @@
     $('#tb-stats-dashboard')?.addEventListener('click', showEditorInsights);
     $('#tb-replace')?.addEventListener('click', replaceSelectedText);
     $('#tb-ai-tag')?.addEventListener('click', autoTagSelectedBookmarks);
+    $('#tb-semantic-search')?.addEventListener('click', () => setSemanticMode(!editorSemanticMode));
+    $('#tb-embed-theme')?.addEventListener('click', showEmbedThemeDialog);
+    $('#sb-llama-status')?.addEventListener('click', () => showLlamaServerDialog());
+    refreshLlamaBadge();
     // NOTE: 意味検索(semanticSearch)/テーマ分類(manageEmbedThemes)は実装未収録で、
     // 未定義参照がここで ReferenceError を投げて以降の全バインドと initialize() が死んでいたため削除。
     $('#tb-organize-all')?.addEventListener('click', organizeAllBookmarks);
@@ -7001,6 +6855,7 @@
         searchCompositionActive = false;
         editorSearch = event.target.value.trim();
         editorSearchMatchIndex = -1;
+        if (editorSemanticMode) scheduleSemanticSearch(editorSearch);
         renderEditorContent();
     });
 
@@ -7009,6 +6864,7 @@
 
         editorSearch = event.target.value.trim();
         editorSearchMatchIndex = -1;
+        if (editorSemanticMode) scheduleSemanticSearch(editorSearch);
 
         renderEditorContent();
     }, 90);
@@ -7017,6 +6873,11 @@
 
     $('#ed-search-input').addEventListener('keydown', event => {
         if (event.isComposing || event.keyCode === 229) return;
+        if (editorSemanticMode && event.key === 'Enter') {
+            scheduleSemanticSearch.cancel?.();
+            runSemanticSearch(event.target.value);
+            return;
+        }
 
         if (event.key === 'Enter') {
             event.preventDefault();
@@ -7095,6 +6956,8 @@
 
     $('#ed-search-clear').addEventListener('click', () => {
         editorSearch = '';
+        editorSemanticResults = null;
+        semanticAbort?.abort();
         editorSearchError = '';
         editorSearchMatchIndex = -1;
         editorSearchHistoryIndex = -1;

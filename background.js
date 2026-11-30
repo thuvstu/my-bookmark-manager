@@ -4,6 +4,8 @@
 // Bookmark Suite – service worker
 // ================================================================
 
+importScripts('lib/vault.js', 'lib/topics.js', 'lib/tagger.js', 'lib/automodel.js', 'lib/collections.js', 'bg-vault.js', 'bg-autotag.js', 'lib/pe-sync.js');
+
 const netscapeHead =
     '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n' +
     '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n' +
@@ -90,23 +92,19 @@ async function quickBackup() {
 
         html += '</DL><p>\n';
 
-        const blobUrl = URL.createObjectURL(
-            new Blob([html], { type: 'text/html;charset=utf-8' })
-        );
-
         const stamp = new Date()
             .toISOString()
             .slice(0, 19)
             .replace(/[:T]/g, '-');
 
         await chrome.downloads.download({
-            url: blobUrl,
+            url: 'data:text/html;charset=utf-8,' + encodeURIComponent(html),
             filename: `bookmark_suite_quick_backup_${stamp}.html`,
             saveAs: false,
             conflictAction: 'uniquify'
         });
 
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 20000);
+        await chrome.storage.local.set({ lastBackupAt: Date.now() });
 
         const settings = await chrome.storage.local.get('cfg-notify');
 
@@ -137,7 +135,7 @@ async function saveOpenTabs() {
         }
 
         const folder = await chrome.bookmarks.create({
-            parentId: '2',
+            parentId: (await self.BmtVault.getRoots()).other,
             title: `保存したタブ ${new Date().toLocaleString('ja-JP')}`
         });
 
@@ -165,6 +163,11 @@ async function saveOpenTabs() {
         await notify('Bookmark Suite', `タブ保存失敗: ${error.message}`);
     }
 }
+
+chrome.commands?.onCommand.addListener((command, tab) => {
+    // sidePanel.open はユーザー操作の直後（await 無し）でないと失敗する
+    if (command === 'open-hub' && tab) chrome.sidePanel.open({ windowId: tab.windowId }).catch(console.warn);
+});
 
 const openEditor = () => {
     chrome.tabs.create({
@@ -201,21 +204,6 @@ chrome.commands?.onCommand.addListener(command => {
     }
 });
 
-// ── scheduled backup reminder ──────────────────────────────────
-
-chrome.alarms.onAlarm.addListener(async alarm => {
-    if (alarm.name !== 'scheduledBackup') return;
-
-    const settings = await chrome.storage.local.get('cfg-schedule');
-
-    if (!settings['cfg-schedule']) return;
-
-    await notify(
-        '定期バックアップ',
-        'Bookmark Suite ポップアップからバックアップを実行してください'
-    );
-});
-
 // ── YouTube 高評価コレクター ──────────────────────────────────
 // yt-collector.js から届く「いいね付け/解除」を chrome.storage.local へ追記保存する。
 // 「ファイルとして保存」は storage 内データを JSON/HTML でエクスポートする形で実現する。
@@ -237,6 +225,7 @@ async function saveYtLiked(list) {
 
 async function ytAddLiked(video) {
     if (!video?.id) return { ok: false };
+    BmtPeSync.queueLike('youtube', { ...video, url: video.url || '' }).catch(() => {});
     const list = await getYtLiked();
     const existing = list.find(v => v.id === video.id);
     if (existing) {
@@ -316,6 +305,7 @@ async function saveXLiked(list) {
 
 async function xAddLiked(post) {
     if (!post?.id) return { ok: false };
+    BmtPeSync.queueLike('x', { ...post, url: post.url || '' }).catch(() => {});
     const list = await getXLiked();
     const existing = list.find(v => v.id === post.id);
     if (existing) {
@@ -395,6 +385,7 @@ async function saveNicoLiked(list) {
 
 async function nicoAddLiked(video) {
     if (!video?.id) return { ok: false };
+    BmtPeSync.queueLike('niconico', { ...video, url: video.url || '' }).catch(() => {});
     const list = await getNicoLiked();
     const existing = list.find(v => v.id === video.id);
     if (existing) {
@@ -721,6 +712,30 @@ function enqueueBookmarkMetadata(rawUrl) {
 
 // ── messages from popup / pages ────────────────────────────────
 
+/* ═══════════════════════════════════════════════════
+   llama.cpp 埋め込みサーバーの起動・停止（Native Messaging: native-host/）
+   ═══════════════════════════════════════════════════ */
+
+const LLAMA_HOST = 'com.bookmarksuite.llama';
+
+async function llamaServerControl(message) {
+    const action = message?.action;
+    if (!['status', 'start', 'stop', 'config'].includes(action)) {
+        return { ok: false, error: `不明な操作: ${action}` };
+    }
+    try {
+        const res = await chrome.runtime.sendNativeMessage(LLAMA_HOST, { action, target: message.target === 'chat' ? 'chat' : 'embed' });
+        return res || { ok: false, error: 'ホストから応答がありません' };
+    } catch (error) {
+        const text = error?.message || String(error);
+        // 未登録 / 拡張ID不一致は「初回セットアップが必要」として UI に案内させる
+        const code = /not found/i.test(text) ? 'host-missing'
+            : /forbidden/i.test(text) ? 'host-forbidden'
+            : 'host-error';
+        return { ok: false, code, error: text, extensionId: chrome.runtime.id };
+    }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
         try {
@@ -732,20 +747,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     break;
                 }
 
-                case 'notify':
-                    await notify(message.title, message.message);
-                    sendResponse({ ok: true });
+                case 'llama-server':
+                    // サイト上で動く content script からは操作させない（拡張自身のページのみ）
+                    if (!sender.url?.startsWith(`chrome-extension://${chrome.runtime.id}/`)) {
+                        sendResponse({ ok: false, error: '拡張機能のページからのみ操作できます' });
+                        break;
+                    }
+                    sendResponse(await llamaServerControl(message));
                     break;
 
-                case 'setSchedule':
-                    if (message.enabled) {
-                        await chrome.alarms.create('scheduledBackup', {
-                            periodInMinutes: message.intervalMinutes || 10080
-                        });
-                    } else {
-                        await chrome.alarms.clear('scheduledBackup');
-                    }
-
+                case 'notify':
+                    await notify(message.title, message.message);
                     sendResponse({ ok: true });
                     break;
 
@@ -833,12 +845,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     sendResponse({ ok: true });
                     break;
 
+                // ── PersonalEncyclopedia への送信 ──
+                case 'pe-enqueue':
+                case 'pe-flush':
+                case 'pe-status':
+                case 'pe-test':
+                case 'pe-backfill':
+                    sendResponse(await BmtPeSync.handleMessage(message));
+                    break;
+
                 default:
-                    sendResponse({});
+                    sendResponse(await handleVaultMessage(message, sender));
                     break;
             }
         } catch (error) {
-            sendResponse({ error: error.message });
+            sendResponse({ ok: false, error: error.message });
         }
     })();
 

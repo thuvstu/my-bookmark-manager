@@ -2880,3 +2880,9 @@ body.dark mark {
     margin-right: 6px;
     border: 1px solid var(--border, #e2e8f0);
 }
+
+/* llama.cpp 埋め込みサーバー稼働中 */
+#sb-llama-status.on {
+    color: var(--green, #198754);
+    font-weight: 600;
+}

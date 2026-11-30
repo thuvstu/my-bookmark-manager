@@ -53,15 +53,24 @@
     return false;
   };
 
-  const send = (type, liked) => {
-    const id = getVideoId();
+  // Shorts は /shorts/<id>
+  const getPageVideoId = () => {
+    const v = getVideoId();
+    if (v) return v;
+    const m = location.pathname.match(/^\/shorts\/([\w-]{6,20})/);
+    return m ? m[1] : '';
+  };
+
+  const send = (type, liked, forcedId) => {
+    const id = forcedId || getPageVideoId();
     if (!id) return;
+    const onPage = id === getPageVideoId();
     chrome.runtime.sendMessage({
       type,
       video: {
         id,
-        title: getTitle(),
-        channel: getChannel(),
+        title: onPage ? getTitle() : id,
+        channel: onPage ? getChannel() : '',
         url: `https://www.youtube.com/watch?v=${id}`,
         likedAt: liked ? Date.now() : null,
       },
@@ -72,20 +81,39 @@
   // YouTube 本家は #segmented-like-button、Shorts は #like-button、
   // Music は ytmusic-like-button-renderer / #like-button / #like-button-view 等に分散する。
   const LIKE_SELECTOR =
-    '#segmented-like-button button, #like-button button, #like-button, like-button-view-model button, ytmusic-like-button-renderer button, ytmusic-like-button-renderer, #like-button-view button, [role="button"][aria-label*="いいね"], [aria-label*="いいね"]';
+    '#segmented-like-button button, #like-button button, #like-button, like-button-view-model button, ytmusic-like-button-renderer button, ytmusic-like-button-renderer, #like-button-view button, [aria-label*="いいね"], [aria-label*="高く評価"], [aria-label*="like this video" i]';
+  // ── 経路1（主）: yt-main.js（MAINワールド）が like API の成功を傍受して通知 ──
+  let lastApiAt = 0;
+  window.addEventListener('message', (e) => {
+    const d = e?.data;
+    if (!d || d.source !== 'yt-collector' || (d.kind !== 'like' && d.kind !== 'unlike')) return;
+    lastApiAt = Date.now();
+    send(d.kind === 'like' ? 'yt-liked' : 'yt-unliked', d.kind === 'like', d.videoId || '');
+  });
+
+  // ── 経路2（従）: DOM クリック。API 傍受が来なかった時だけ使う ──
+  // YouTube は押下後にボタン要素を作り直すので、保持した参照ではなく毎回探し直す。
+  const findLikeButton = () => document.querySelector(
+    'ytd-watch-metadata like-button-view-model button, #segmented-like-button button, ' +
+    'ytd-reel-video-renderer[is-active] like-button-view-model button, ytmusic-like-button-renderer #button-shape-like button, ' +
+    'ytmusic-like-button-renderer'
+  );
   document.addEventListener('click', (event) => {
     const button = event.target.closest?.(LIKE_SELECTOR);
-    if (!button) return;
-    // Music は状態反映が遅いので最大2秒ポーリングし、最後の状態で確定する
-    const started = Date.now();
+    if (!button || button.closest('dislike-button-view-model')) return;
+    const before = isLiked(button);
+    const clickedAt = Date.now();
     const tick = () => {
       try {
-        if (isLiked(button)) { send('yt-liked', true); return; }
-        if (Date.now() - started > 2000) { send('yt-unliked', false); return; }
+        if (lastApiAt >= clickedAt) return; // API 経路で確定済み
+        const cur = button.isConnected ? button : (findLikeButton() || button);
+        const now = isLiked(cur);
+        if (now !== before) { send(now ? 'yt-liked' : 'yt-unliked', now); return; }
+        if (Date.now() - clickedAt > 3000) return; // 判別不能なら何もしない（誤記録防止）
         setTimeout(tick, 300);
       } catch { /* ignore */ }
     };
-    setTimeout(tick, 350);
+    setTimeout(tick, 500);
   }, true);
 
   // 既存リストページの一括取り込み（ポップアップから要求される）

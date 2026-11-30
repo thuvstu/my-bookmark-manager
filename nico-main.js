@@ -68,7 +68,9 @@
     const origFetch = window.fetch;
     window.fetch = function (...args) {
       const [input, init] = args;
-      const urlStr = typeof input === 'string' ? input : (input?.url || '');
+      // ニコニコは fetch(new URL(...), init) と URL オブジェクトで呼ぶので String() 化が必須
+      const urlStr = typeof input === 'string' ? input
+        : (input instanceof URL ? input.href : (input?.url || String(input || '')));
       const method = init?.method || (typeof input === 'object' ? input?.method : undefined) || 'GET';
       const p = origFetch.apply(this, args);
       if (typeof urlStr === 'string' && NVAPI_RE.test(urlStr) && urlStr.includes(LIKE_PATH)) {
@@ -85,7 +87,7 @@
     const origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function (method, url, ...rest) {
       this.__nicoMethod = method;
-      this.__nicoUrl = String(url || '');
+      this.__nicoUrl = String(url?.href || url || '');
       return origOpen.call(this, method, url, ...rest);
     };
     XMLHttpRequest.prototype.send = function (body) {

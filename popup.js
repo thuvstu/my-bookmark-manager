@@ -121,7 +121,7 @@ async function getActiveHttpTab() {
 
 const SETTINGS = [
   'chk-bm', 'chk-rl', 'chk-hs', 'chk-lw-hs', 'chk-csv-hs', 'chk-save-as', 'hs-limit',
-  'cfg-notify', 'cfg-schedule', 'cfg-schedule-freq',
+  'cfg-notify',
   'cfg-url-enabled', 'cfg-url-log', 'cfg-url-exclude'
 ];
 
@@ -280,16 +280,6 @@ async function saveSettings() {
       await updateCounts();
     } catch (e) { setStatus('❌ RL削除失敗: ' + e.message); }
   });
-  el('btn-rl-open').addEventListener('click', async () => {
-    try {
-      if (chrome.sidePanel?.open) {
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        await chrome.sidePanel.open({ windowId: tab.windowId });
-      } else {
-        setStatus('サイドパネルAPIが使えません。Chrome の Reading List (サイドパネル) を手動で開いてください');
-      }
-    } catch (e) { setStatus('サイドパネルを開けません: ' + e.message); }
-  });
   el('btn-yt-save-current').addEventListener('click', ytSaveCurrent);
   el('btn-yt-import').addEventListener('click', ytImport);
 
@@ -366,25 +356,13 @@ async function ytImport() {
     } catch (e) { setStatus('❌ エディタへ渡せません: ' + e.message); }
   });
 
-  el('btn-quick-backup').addEventListener('click', async () => {
-    setStatus('⚡ クイックバックアップを実行中...');
-    try {
-      await chrome.runtime.sendMessage({ type: 'quick-backup' });
-      setStatus('✅ クイックバックアップを開始しました（ダウンロードを確認）');
-      await updateCounts();
-      await updateLastBackup();
-    } catch (err) {
-      setStatus('エラー: ' + err.message);
-    }
+  el('btn-open-hub').addEventListener('click', async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    await chrome.sidePanel.open({ windowId: tab.windowId });
+    window.close();
   });
 
   // 設定タブ
-  el('cfg-schedule').addEventListener('change', async (e) => {
-    const freq = parseInt(el('cfg-schedule-freq').value) || 10080;
-    try {
-      await chrome.runtime.sendMessage({ type: 'setSchedule', enabled: e.target.checked, intervalMinutes: freq });
-    } catch (err) { console.warn(err); }
-  });
   el('btn-export-settings').addEventListener('click', async () => {
     const all = await chrome.storage.local.get(null);
     const a = document.createElement('a');

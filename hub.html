@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bookmark Suite ハブ</title>
+<link rel="stylesheet" href="hub.css">
+</head>
+<body>
+<header>
+    <nav id="tabs">
+        <button type="button" data-tab="search" class="on">検索</button>
+        <button type="button" data-tab="collect">コレクション</button>
+        <button type="button" data-tab="ask">アシスタント</button>
+        <button type="button" data-tab="tidy">整理</button>
+        <button type="button" data-tab="library">保存箱</button>
+        <button type="button" data-tab="safety">復元・設定</button>
+    </nav>
+    <div class="row">
+        <button type="button" id="archive-now" title="今のタブを丸ごと保存">魚拓</button>
+        <button type="button" id="open-editor">エディタ</button>
+    </div>
+</header>
+
+<main>
+    <section data-view="search">
+        <div class="row">
+            <input type="search" id="q" list="recent-queries" placeholder="検索（例: rust #入門 site:zenn.dev after:3m）" autocomplete="off">
+            <button type="button" id="pin" title="この検索を保存">保存</button>
+        </div>
+        <datalist id="recent-queries"></datalist>
+        <div class="row wrap" id="saved"></div>
+        <div class="row wrap" id="sources">
+            <label><input type="checkbox" value="bookmark" checked>ブックマーク</label>
+            <label><input type="checkbox" value="item" checked>コレクション</label>
+            <label><input type="checkbox" value="history" checked>履歴</label>
+            <label><input type="checkbox" value="clip" checked>クリップ</label>
+            <label><input type="checkbox" value="archive" checked>魚拓</label>
+            <label class="sep"><input type="checkbox" id="semantic" checked>意味でも探す</label>
+            <select id="sort" class="auto"><option value="relevance">関連順</option><option value="newest">新しい順</option><option value="oldest">古い順</option><option value="visits">よく見る順</option></select>
+        </div>
+        <div class="row wrap" id="facets"></div>
+        <div class="muted" id="search-status"></div>
+        <ul class="list" id="results"></ul>
+        <button type="button" id="more" hidden>さらに表示</button>
+        <details><summary>検索の書き方</summary>
+            <p class="muted">語を並べると全部含むもの / "語句" 完全一致 / -語 除外 / #タグ / site:ドメイン / in:フォルダ名 / by:作者 / is:bookmark・history・clip・archive・item / after:2026-01 before:7d / rating:3<br>
+            ↑↓ 選択、Enter 開く、Ctrl+Enter 裏で開く、F2 タグ編集、/ 検索欄へ、Esc 消去、Ctrl+Space 意味検索を起動</p>
+        </details>
+    </section>
+
+    <section data-view="collect" hidden>
+        <div class="row wrap" id="col-sites"></div>
+        <div class="row">
+            <input type="search" id="col-q" placeholder="絞り込み（#タグ by:作者 も使えます）">
+            <select id="col-filter" class="auto"><option value="all">すべて</option><option value="untagged">自分のタグなし</option><option value="private">非公開のみ</option><option value="gone">元が削除されたもの</option><option value="unlisted">解除済み</option></select>
+        </div>
+        <div class="row wrap"><span class="muted" id="col-count"></span><button type="button" class="small" id="col-select-all">全選択</button><button type="button" class="small" id="col-export">JSONで書き出す</button></div>
+        <div class="row wrap apply-bar" id="col-bulk" hidden>
+            <span id="col-selected"></span>
+            <button type="button" class="small" id="col-tag">タグ</button>
+            <button type="button" class="small" id="col-note">メモ</button>
+            <button type="button" class="small" id="col-bookmark">ブックマークに追加</button>
+            <button type="button" class="small" id="col-delete">削除</button>
+            <button type="button" class="small" id="col-clear">解除</button>
+        </div>
+        <div class="row"><span class="muted" id="col-status"></span><button type="button" id="col-cancel" hidden>中止</button></div>
+        <div class="cards" id="col-grid"></div>
+        <button type="button" id="col-more" hidden>さらに表示</button>
+        <details><summary>サイトとつなぐ</summary><div id="col-connect"></div></details>
+        <details><summary>ほかのサイト: 開いている一覧ページを取り込む</summary>
+            <p class="muted">お気に入り・マイリスト・ほしい物リストなどの一覧を表示してから押してください。下までスクロールして集めます。</p>
+            <button type="button" id="col-scan">このページを調べる</button>
+            <div id="col-scan-result"></div>
+        </details>
+        <p class="muted">YouTube・X・ニコニコのいいねは、これまで通り自動で記録されたものが並びます。</p>
+    </section>
+
+    <section data-view="ask" hidden>
+        <div id="chat"></div>
+        <form id="ask-form">
+            <textarea id="ask-input" rows="2" placeholder="例: 前に読んだ GPU の記事どれだっけ？ / このあたりの内容をまとめて（Enterで送信）"></textarea>
+            <button class="primary">聞く</button>
+        </form>
+        <details id="llm-settings">
+            <summary>回答と判定に使う LLM（既定: この PC の Qwen3.8）</summary>
+            <label>エンドポイント<input id="llm-endpoint"></label>
+            <label>モデル名<input id="llm-model"></label>
+            <label>APIキー（ローカルなら空欄）<input id="llm-key" type="password"></label>
+            <div class="row wrap"><button type="button" id="llm-save" class="primary">保存して接続確認</button><button type="button" id="llm-start">Qwen を起動</button><button type="button" id="llm-stop">停止（メモリを空ける）</button></div>
+            <div class="muted" id="llm-test"></div>
+        </details>
+    </section>
+
+    <section data-view="tidy" hidden>
+        <div class="card">
+            <label>対象
+                <select id="scope">
+                    <option value="untagged">タグが無いもの</option>
+                    <option value="recent">最近30日に追加したもの</option>
+                    <option value="all">すべてのブックマーク</option>
+                </select>
+            </label>
+            <label>フォルダで絞る<select id="scope-folder"></select></label>
+            <div class="muted" id="scope-info"></div>
+        </div>
+        <div class="card" id="autotag">
+            <b>自動タグ付け</b>
+            <p class="muted">確実と判定できるタグだけを、確認なしで付けます。外したタグは同じページに二度と付けません。</p>
+            <label class="check"><input type="checkbox" id="at-enabled">新しいブックマークに自動で付ける</label>
+            <label>確実とみなす基準
+                <select id="at-target">
+                    <option value="0.97">厳しい（目標の正解率 97%・おすすめ）</option>
+                    <option value="0.95">標準（95%）</option>
+                    <option value="0.9">多めに付ける（90%）</option>
+                </select>
+            </label>
+            <label class="check"><input type="checkbox" id="at-server">埋め込みサーバーが止まっていたら一時的に起動する</label>
+            <div class="row wrap">
+                <button type="button" class="primary" id="at-all">今あるブックマークにも付ける</button>
+                <button type="button" id="at-train">学習し直す</button>
+            </div>
+            <div class="muted" id="at-model"></div>
+            <div class="muted" id="at-status"></div>
+            <details><summary>自動で付けた記録（取り消し）</summary><div id="at-log"></div></details>
+        </div>
+        <div class="card">
+            <b>フォルダ整理・タグ付け</b>
+            <p class="muted">大量の判定は埋め込みモデル、迷ったものだけ Qwen3.8 が1件約3秒で判定します。</p>
+            <label>振り分け先
+                <select id="org-structure">
+                    <option value="existing">今あるフォルダに振り分ける</option>
+                    <option value="new">フォルダ構成を新しく考える</option>
+                </select>
+            </label>
+            <label>判定の方法
+                <select id="org-mode">
+                    <option value="auto">迷うものだけ Qwen（おすすめ）</option>
+                    <option value="all">全件 Qwen（丁寧・時間がかかる）</option>
+                    <option value="none">埋め込みだけ（速い）</option>
+                </select>
+            </label>
+            <label class="check"><input type="checkbox" id="org-fetch" checked>先にページ本文を取り込んで判定材料にする</label>
+            <div class="row wrap">
+                <button type="button" class="primary job" id="org-plan">フォルダ整理を始める</button>
+            </div>
+            <hr>
+            <label>タグの決め方
+                <select id="tag-mode">
+                    <option value="fast">埋め込みと既存タグから（速い）</option>
+                    <option value="generate">Qwen にも考えさせる（1件 約12秒）</option>
+                    <option value="verify">迷う候補を Qwen が1つずつ確認（1件 約20秒）</option>
+                </select>
+            </label>
+            <div class="row wrap"><button type="button" class="primary job" id="org-tag">タグを提案</button></div>
+            <details id="tag-manage"><summary>タグの統合・改名・削除</summary>
+                <div id="tag-merges"></div>
+                <input type="search" id="tag-filter" placeholder="タグを絞り込み">
+                <div id="tag-list"></div>
+            </details>
+        </div>
+        <div class="grid">
+            <button type="button" class="job" data-job="fetch">本文を取り込む<small>検索・判定の精度が上がります</small></button>
+            <button type="button" class="job" data-job="dead">リンク切れを探す<small>404 などを検出</small></button>
+            <button type="button" class="job" data-job="dup">重複を探す<small>追跡パラメータ違いも同一扱い</small></button>
+            <button type="button" id="undo" disabled>直前の適用を戻す<small id="undo-label">まだありません</small></button>
+        </div>
+        <div class="row"><span class="muted" id="job-status"></span><button type="button" id="job-cancel" hidden>中止</button></div>
+        <div id="proposals"></div>
+    </section>
+
+    <section data-view="library" hidden>
+        <div class="row wrap" id="kinds">
+            <button type="button" data-kind="archive" class="on">魚拓</button>
+            <button type="button" data-kind="clip">クリップ</button>
+            <button type="button" data-kind="history">履歴</button>
+        </div>
+        <input type="search" id="lib-q" placeholder="絞り込み">
+        <div class="muted" id="lib-status"></div>
+        <ul class="list" id="lib-list"></ul>
+        <button type="button" id="lib-more" hidden>さらに表示</button>
+    </section>
+
+    <section data-view="safety" hidden>
+        <h3>自動スナップショット</h3>
+        <p class="muted">ブックマークが変わるたびに自動で保存しています。操作は不要です。戻したい時だけ使ってください（「消えた分を戻す」は今あるものを消しません）。</p>
+        <ul class="list" id="snapshots"></ul>
+        <h3>設定</h3>
+        <div class="card" id="prefs">
+            <label class="check"><input type="checkbox" data-pref="ctrlD">Ctrl+D をこの拡張の保存パネルにする</label>
+            <label class="check"><input type="checkbox" data-pref="saveHistory">閲覧履歴を無期限に自動保存する</label>
+            <label class="check"><input type="checkbox" data-pref="textBookmarked">ブックマーク済みページを開いたら本文も保存する</label>
+            <label class="check"><input type="checkbox" data-pref="textAll">すべての閲覧ページの本文も保存する（ログイン後の画面も含まれます）</label>
+            <label class="check"><input type="checkbox" data-pref="weeklyFile">週1回、ダウンロード/BookmarkSuite/ にHTMLを自動で書き出す</label>
+        </div>
+        <div class="row wrap">
+            <button type="button" id="import-history">Chrome の履歴を今すぐ取り込む</button>
+            <button type="button" id="export-all">全データを書き出す（JSON）</button>
+            <button type="button" id="clear-history">保存した履歴と本文を消去</button>
+        </div>
+        <div class="muted" id="safety-status"></div>
+        <h3>埋め込みサーバー（llama.cpp）</h3>
+        <div class="row wrap">
+            <button type="button" id="embed-start">起動</button>
+            <button type="button" id="embed-stop">停止</button>
+            <span class="muted" id="embed-status"></span>
+        </div>
+    </section>
+</main>
+
+<script src="lib/vault.js"></script>
+<script src="lib/pagetext.js"></script>
+<script src="ai-tagger.js"></script>
+<script src="embeddings.js"></script>
+<script src="lib/llm.js"></script>
+<script src="lib/organize.js"></script>
+<script src="lib/retrieval.js"></script>
+<script src="lib/search.js"></script>
+<script src="lib/topics.js"></script>
+<script src="lib/tagger.js"></script>
+<script src="lib/automodel.js"></script>
+<script src="lib/pe-sync.js"></script>
+<script src="lib/collections.js"></script>
+<script src="hub.js"></script>
+<script src="hub-organize.js"></script>
+<script src="hub-search.js"></script>
+<script src="hub-tags.js"></script>
+<script src="hub-collect.js"></script>
+</body>
+</html>

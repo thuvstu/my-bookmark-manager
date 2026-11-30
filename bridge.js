@@ -9,25 +9,18 @@
 
     const api = window.BookmarkSuite;
 
-    if (!api || !chrome?.bookmarks?.getTree || !chrome?.downloads) {
+    if (!api || !chrome?.bookmarks?.getTree) {
         document.getElementById('bs-banner')?.remove();
         return;
     }
 
-    const SPECIAL_ROOT_IDS = ['1', '2'];
-
-    const NETSCAPE_HEAD =
-        '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n' +
-        '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n' +
-        '<TITLE>Bookmarks</TITLE>\n' +
-        '<H1>Bookmarks</H1>\n' +
-        '<DL><p>\n';
-
-    const escapeText = value => String(value ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+    // 最上位フォルダのIDはブラウザごとに違うので、読み込み時に実際の値を取得する
+    let SPECIAL_ROOT_IDS = [];
+    let roots = null;
+    const loadRoots = async () => {
+        roots = await window.BmtVault.getRoots();
+        SPECIAL_ROOT_IDS = roots.ids;
+    };
 
     // ── toolbar injection ─────────────────────────────────────────
 
@@ -99,75 +92,12 @@
         return converted;
     }
 
-    function buildNetscapeBackup(rootNode) {
-        let html = NETSCAPE_HEAD;
-
-        const walk = node => {
-            if (node.url) {
-                html +=
-                    `        <DT><A HREF="${escapeText(node.url)}" ` +
-                    `ADD_DATE="${Math.floor((node.dateAdded || 0) / 1000)}">` +
-                    `${escapeText(node.title)}</A>\n`;
-
-                return;
-            }
-
-            html +=
-                `    <DT><H3>${escapeText(node.title || 'Folder')}</H3>\n` +
-                '    <DL><p>\n';
-
-            for (const child of node.children || []) {
-                walk(child);
-            }
-
-            html += '    </DL><p>\n';
-        };
-
-        for (const child of rootNode?.children || []) {
-            walk(child);
-        }
-
-        return `${html}</DL><p>\n`;
-    }
-
-    async function downloadBackup(html) {
-        const stamp = new Date()
-            .toISOString()
-            .slice(0, 19)
-            .replace(/[:T]/g, '-');
-
-        const blobUrl = URL.createObjectURL(
-            new Blob([html], { type: 'text/html;charset=utf-8' })
-        );
-
-        await new Promise((resolve, reject) => {
-            chrome.downloads.download(
-                {
-                    url: blobUrl,
-                    filename: `bookmark_suite_backup_${stamp}.html`,
-                    saveAs: false,
-                    conflictAction: 'uniquify'
-                },
-                downloadId => {
-                    const error = chrome.runtime.lastError;
-
-                    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-
-                    if (error) {
-                        reject(new Error(error.message));
-                    } else {
-                        resolve(downloadId);
-                    }
-                }
-            );
-        });
-    }
-
     async function createEditorNode(browserParentId, node, index) {
         const created = await bookmarksCall('create', {
             parentId: browserParentId,
             ...(Number.isInteger(index) ? { index } : {}),
-            title: String(node.title || node.url || 'Untitled').slice(0, 250),
+            title: window.BmtVault.buildTitle(
+                String(node.title || node.url || 'Untitled').slice(0, 250), node.tags || [], node.rating),
             ...(node.type === 'link' && node.url ? { url: node.url } : {})
         });
 
@@ -197,6 +127,7 @@
 
         try {
             api.setStatus('🌐 ブラウザのブックマークを取得中...');
+            await loadRoots();
             const root = await getBrowserTree();
 
             const tree = (root?.children || []).map(convertBrowserNode);
@@ -240,6 +171,7 @@
     // ── save back to browser ──────────────────────────────────────
 
     async function saveToBrowser() {
+        await loadRoots();
         const editorTree = api.getTree();
 
         const mappedRoots = editorTree.filter(
@@ -254,14 +186,24 @@
             return;
         }
 
+        // エディタが古いまま上書きすると、Ctrl+D などで後から足した分が消えるので件数を知らせる
+        const editorUrls = new Set();
+        const collect = nodes => nodes.forEach(n => n.type === 'folder' ? collect(n.children || []) : editorUrls.add(n.url));
+        collect(editorTree);
+        const current = window.BmtVault.flattenBookmarks([await getBrowserTree()]).links;
+        const lost = current.filter(l => !editorUrls.has(l.url));
+        const warning = lost.length
+            ? `⚠️ ブラウザにあってエディタに無い ${lost.length} 件が消えます（例: ${lost.slice(0, 3).map(l => l.title || l.url).join(' / ')}）。\n意図していなければキャンセルして「🌐 再読込」してください。\n\n`
+            : '';
+
         const confirmed = await api.confirm(
-            '現在のブラウザのブックマークバー／その他のブックマークを消去し、' +
+            warning + '現在のブラウザのブックマークバー／その他のブックマークを消去し、' +
             'エディタの内容で上書きします。\n' +
-            '直前の状態は HTML バックアップとして自動ダウンロードされます。よろしいですか？',
+            '直前の状態は自動スナップショットに残り、ハブの「復元・設定」から戻せます。よろしいですか？',
             {
                 title: '☁️ ブラウザへ書き戻し',
                 danger: true,
-                okLabel: 'バックアップして上書き'
+                okLabel: '上書き'
             }
         );
 
@@ -271,8 +213,7 @@
         createdCount = 0;
 
         try {
-            api.setStatus('💾 自動バックアップを保存中...');
-            await downloadBackup(buildNetscapeBackup(await getBrowserTree()));
+            await window.BmtVault.takeSnapshot('書き戻し前');
 
             api.setStatus('🧹 既存のブックマークを消去中...');
 
@@ -309,7 +250,7 @@
             );
 
             for (const extra of unmapped) {
-                await createEditorNode('2', extra);
+                await createEditorNode(roots.other, extra);
             }
 
             api.setStatus(
@@ -367,14 +308,13 @@
             const items = api.getMergerItems();
             if (!items.length) return;
             const confirmed = await api.confirm(
-                `マージ結果 ${items.length}件を「その他のブックマーク」にドメイン別フォルダで追加します。\n※ 既存のブックマークは削除しません (追加のみ)。\n※ 事前に HTML バックアップを自動ダウンロードします。`,
-                { title: '☁️ ブウザへ即適用', danger: true, okLabel: 'バックアップして追加' }
+                `マージ結果 ${items.length}件を「その他のブックマーク」にドメイン別フォルダで追加します。\n※ 既存のブックマークは削除しません (追加のみ)。\n※ 事前に自動スナップショットを取ります。`,
+                { title: '☁️ ブウザへ即適用', danger: true, okLabel: '追加' }
             );
             if (!confirmed) return;
             applyBtn.disabled = true;
             try {
-                api.setStatus('💾 自動バックアップを保存中...');
-                await downloadBackup(buildNetscapeBackup(await getBrowserTree()));
+                await window.BmtVault.takeSnapshot('追加前');
 
                 const groups = new Map();
                 for (const it of items) {
@@ -383,7 +323,7 @@
                 }
                 let count = 0;
                 for (const [hostname, list] of groups) {
-                    const folder = await bookmarksCall('create', { parentId: '2', title: hostname });
+                    const folder = await bookmarksCall('create', { parentId: (await window.BmtVault.getRoots()).other, title: hostname });
                     for (const it of list) {
                         await bookmarksCall('create', { parentId: folder.id, title: it.title || it.url, url: it.url });
                         count += 1;

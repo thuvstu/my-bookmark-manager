@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>魚拓ビューア</title>
+<link rel="stylesheet" href="hub.css">
+<style>
+    body { display: flex; flex-direction: column; height: 100vh; }
+    #bar { padding: 6px 10px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    #bar .meta { flex: 1; min-width: 0; }
+    iframe { flex: 1; border: 0; width: 100%; background: #fff; }
+    #shot { flex: 1; overflow: auto; } #shot img { max-width: 100%; }
+</style>
+</head>
+<body>
+<div id="bar">
+    <span class="meta" id="info">読み込み中…</span>
+    <button type="button" id="toggle" hidden>スクリーンショット</button>
+    <button type="button" id="save">HTMLファイルに保存</button>
+</div>
+<!-- allow-scripts / allow-same-origin を付けないので保存ページのコードは一切動かない -->
+<iframe id="frame" sandbox="allow-popups allow-popups-to-escape-sandbox"></iframe>
+<div id="shot" hidden></div>
+<script src="lib/vault.js"></script>
+<script src="viewer.js"></script>
+</body>
+</html>

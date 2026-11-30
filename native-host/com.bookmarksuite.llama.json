@@ -1,0 +1,13 @@
+{
+  "name": "com.bookmarksuite.llama",
+  "description": "Bookmark Suite llama.cpp launcher",
+  "path": "C:\\Users\\gogok\\Documents\\programming\\chrome拡張\\my-bookmark-manager\\native-host\\llama_host.bat",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://bcglbeenoffkamkhbmbhpacojpnnlfbk/",
+    "chrome-extension://bgnodlfhlddclpeflilnimeokkmjgcpp/",
+    "chrome-extension://bcbjjpbfoifbmonehaancgdommiflpga/",
+    "chrome-extension://lolaacldbmbdgljfpmlmmlekomedjgka/",
+    "chrome-extension://hgnkhmkaobmjofanmnanlainjobhndco/"
+  ]
+}

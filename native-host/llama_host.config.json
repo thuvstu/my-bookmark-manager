@@ -1,0 +1,9 @@
+{
+    "serverExe":  "C:\\Users\\gogok\\source\\llama.cpp\\build\\bin\\Release\\llama-server.exe",
+    "model":  "C:\\Users\\gogok\\models\\embedgemma2.gguf",
+    "host":  "127.0.0.1",
+    "port":  8080,
+    "extraArgs":  [
+
+                  ]
+}

@@ -178,7 +178,7 @@
             color: #ffffff;
         }
 
-        #btn-quick-backup {
+        #btn-open-hub {
             background: rgba(255, 255, 255, 0.18);
             color: #ffffff;
             border: 1px solid rgba(255, 255, 255, 0.35);
@@ -616,9 +616,9 @@
         <div class="sh-actions">
             <button id="btn-open-editor" class="sh-btn" title="ブックマークマネージャ代わり。自動で現在のブックマークを表示">🚀 エディタを開く</button>
             <button id="btn-open-editor-import" class="sh-btn" title="現在のブックマークをエディタで直接開く">📂 今のBMでエディタを開く</button>
-            <button id="btn-quick-backup" class="sh-btn" title="HTMLバックアップをダウンロード">⚡ クイックバックアップ</button>
+            <button id="btn-open-hub" class="sh-btn" title="検索・アシスタント・整理・復元 (Alt+Shift+K)">🔎 検索・アシスタント</button>
         </div>
-        <p class="note" style="margin:8px 14px 0">💡 以後は <b>Ctrl+Shift+O (ブックマークマネージャ)</b> は不要です。エディタがその役目を果たします。</p>
+        <p class="note" style="margin:8px 14px 0">💡 ページ上の <b>Ctrl+D</b> で保存。バックアップは自動です。</p>
     </div>
 
     <div class="tabs">
@@ -702,7 +702,6 @@
             </div>
             <div class="btn-row">
                 <button id="btn-rl-remove-current" class="action-btn btn-red">🗑️ 削除</button>
-                <button id="btn-rl-open" class="action-btn btn-purple">↗ サイドパネルを開く</button>
             </div>
             <p class="note">Reading List は Chrome 120+ / Side Panel が有効な環境で動作します。保存できるのは http/https のページのみです。</p>
         </div>
@@ -840,17 +839,6 @@
             <label class="chk-label"><input type="checkbox" id="cfg-notify" checked> 完了通知</label>
         </div>
 
-        <div class="panel">
-            <h2>⏰ スケジュール</h2>
-
-            <label class="chk-label"><input type="checkbox" id="cfg-schedule"> 定期バックアップ</label>
-
-            <div class="settings-row"><label>頻度:</label><select id="cfg-schedule-freq">
-                    <option value="1440">毎日</option>
-                    <option value="10080" selected>毎週</option>
-                    <option value="43200">毎月</option>
-                </select></div>
-        </div>
 
         <div class="panel">
             <h2>🧹 URLクリーナー</h2>
@@ -868,6 +856,20 @@
         </div>
 
         <div class="panel">
+            <h2>📚 PersonalEncyclopedia に送る</h2>
+            <label class="chk-label"><input type="checkbox" id="pe-enabled"> 送る(Google 検索・ブックマーク・いいね)</label>
+            <div class="settings-row"><label>ホスト:</label><input type="text" id="pe-host" placeholder="192.168.0.10"></div>
+            <div class="settings-row"><label>ポート:</label><input type="number" id="pe-port" value="8080"></div>
+            <div class="settings-row"><label>トークン:</label><input type="password" id="pe-token"></div>
+            <div class="btn-row">
+                <button id="pe-test" class="action-btn btn-blue">接続テスト</button>
+                <button id="pe-flush" class="action-btn btn-green">今すぐ送る</button>
+                <button id="pe-backfill" class="action-btn btn-blue">今ある分も送る</button>
+            </div>
+            <div class="settings-row"><span id="pe-status">-</span></div>
+        </div>
+
+        <div class="panel">
             <h2>💾 データ管理</h2>
 
             <div class="btn-row">
@@ -881,6 +883,7 @@
 
     <div id="status">準備完了。操作を選択してください。</div>
     <script src="popup.js"></script>
+    <script src="pe-settings.js"></script>
 </body>
 
 </html>
