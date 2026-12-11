@@ -851,6 +851,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 case 'pe-status':
                 case 'pe-test':
                 case 'pe-backfill':
+                case 'pe-clip':
+                case 'pe-search':
                     sendResponse(await BmtPeSync.handleMessage(message));
                     break;
 

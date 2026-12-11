@@ -129,10 +129,30 @@
         status(!query ? `最近のもの（索引 ${docs.length.toLocaleString()} 件）`
             : result.partial ? `すべての語を含むものは無いので、一部一致を表示（${hits.length} 件）`
                 : `${hits.length.toLocaleString()} 件`);
+        schedulePe(id, q.text);
         // 手が止まったら、言い回しが違っても意味が近いものを足す
         if ($('#semantic').checked && q.text.length >= 3 && $('#sort').value === 'relevance') {
             semanticTimer = setTimeout(() => addSemantic(id, q, docs), 600);
         }
+    }
+
+    // C28: PersonalEncyclopedia のエントリーも引く(PE につながるときだけ。つながらなければ何も出さない)
+    let peTimer;
+    function schedulePe(id, text) {
+        clearTimeout(peTimer);
+        const box = $('#pe-results');
+        if (!text || text.length < 2) { box.hidden = true; return; }
+        peTimer = setTimeout(async () => {
+            const r = await chrome.runtime.sendMessage({ type: 'pe-search', q: text, limit: 8 }).catch(() => null);
+            if (id !== run) return;
+            if (!r?.ok || !r.results?.length) { box.hidden = true; return; }
+            box.replaceChildren(
+                h('div', { className: 'muted', textContent: `PE のエントリー ${r.results.length} 件` }),
+                ...r.results.map(e => h('div', { className: 'pe-hit' },
+                    h('strong', { textContent: e.title || '(無題)' }),
+                    e.snippet ? h('div', { className: 'muted', textContent: e.snippet }) : null)));
+            box.hidden = false;
+        }, 400);
     }
 
     async function addSemantic(id, q, docs) {

@@ -19,12 +19,31 @@
         $('pe-host').value = cfg.host || '';
         $('pe-port').value = cfg.port || 8080;
         $('pe-token').value = cfg.token || '';
+        for (const i of document.querySelectorAll('#pe-kinds input')) i.checked = (cfg.kinds || {})[i.dataset.kind] !== false;
         await showStatus();
     };
 
+    // C27: 種類ごとのオンオフ(lib/pe-sync.js の kindOn と同じ名前)
+    const KINDS = [['search', 'Google 検索'], ['bookmark', 'ブックマーク'], ['clip', '右クリックで送る'],
+        ['youtube', 'YouTube'], ['x', 'X'], ['niconico', 'ニコニコ'], ['pixiv', 'pixiv'],
+        ['github', 'GitHub スター'], ['qiita', 'Qiita'], ['hatena', 'はてブ']];
+    const kindsBox = $('pe-kinds');
+    if (kindsBox) {
+        for (const [k, label] of KINDS) {
+            const l = document.createElement('label');
+            l.className = 'chk-label';
+            l.innerHTML = `<input type="checkbox" data-kind="${k}"> ${label}`;
+            kindsBox.appendChild(l);
+        }
+    }
+    const readKinds = () => Object.fromEntries([...document.querySelectorAll('#pe-kinds input')].map(i => [i.dataset.kind, i.checked]));
+
     const save = async () => {
+        const prev = (await chrome.storage.local.get(KEY))[KEY] || {};
         await chrome.storage.local.set({
             [KEY]: {
+                ...prev,
+                kinds: readKinds(),
                 enabled: $('pe-enabled').checked,
                 host: $('pe-host').value.trim(),
                 port: Number($('pe-port').value) || 8080,
@@ -34,6 +53,7 @@
     };
 
     for (const id of ['pe-enabled', 'pe-host', 'pe-port', 'pe-token']) $(id).addEventListener('change', save);
+    kindsBox?.addEventListener('change', save);
 
     $('pe-test').addEventListener('click', async () => {
         await save();

@@ -304,7 +304,10 @@ const MENUS = [
     { id: 'bs-clip-text', title: '選択テキストを保存', contexts: ['selection'] },
     { id: 'bs-clip-image', title: 'この画像を保存', contexts: ['image'] },
     { id: 'bs-clip-link', title: 'このリンクを保存', contexts: ['link'] },
-    { id: 'bs-hub', title: 'Bookmark Suite を横に開く', contexts: ['page', 'action'] }
+    { id: 'bs-hub', title: 'Bookmark Suite を横に開く', contexts: ['page', 'action'] },
+    // C26: PE の受信箱へ送る(承認は PE 側で人が行う)
+    { id: 'bs-pe-page', title: 'このページを PE に送る', contexts: ['page'] },
+    { id: 'bs-pe-link', title: 'このリンクを PE に送る', contexts: ['link'] }
 ];
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
@@ -316,6 +319,16 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         const base = { url: tab?.url, title: tab?.title };
         if (info.menuItemId === 'bs-save') {
             await chrome.tabs.sendMessage(tab.id, { type: 'bs-open-quicksave' });
+            return;
+        }
+        if (info.menuItemId === 'bs-pe-page' || info.menuItemId === 'bs-pe-link') {
+            const isLink = info.menuItemId === 'bs-pe-link';
+            const n = await BmtPeSync.queueClip({
+                url: isLink ? info.linkUrl : tab?.url,
+                title: isLink ? (info.linkText || info.linkUrl) : tab?.title,
+                note: info.selectionText || null
+            });
+            await flash(n ? 'PE' : '×', tab.id);
             return;
         }
         if (info.menuItemId === 'bs-archive') { await flash('…', tab.id); await archiveTab(tab); }
